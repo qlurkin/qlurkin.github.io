@@ -3,7 +3,7 @@
 
 import { bytesToData, joinPath } from './vfs.js';
 
-const MAX_FILE = 2 * 1024 * 1024; // the browser keeps only ~5 MB for the whole file system
+const MAX_FILE = 20 * 1024 * 1024; // the whole file system is in memory and saved after each change
 
 export function setupDrop({ element, vfs, cwd, prettyPath }) {
   const overlay = document.createElement('div');

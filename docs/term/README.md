@@ -6,7 +6,7 @@ system, and programs stored as files in `/bin`. Students can navigate with
 programs, and see that every command, even `ls`, is just an executable file
 found through the `PATH` variable.
 
-Everything runs in the browser and is saved in its `localStorage`. There is no server-side code.
+Everything runs in the browser and is saved in it (IndexedDB for the files, `localStorage` for the history and user name). There is no server-side code.
 
 ## Running it
 
@@ -28,7 +28,7 @@ them; the page reloads itself once on the first visit. HTTPS (or localhost) is r
 
 The `var/` folder of the web site is mounted **read-only at `/var`**. Its files are
 downloaded each time the page opens and are not stored in the browser, so they don't
-use its ~5 MB quota. Put exercises, data files and scripts there for students.
+use its storage. Put exercises, data files and scripts there for students.
 Files starting with `#!` (scripts) or WebAssembly binaries are executable.
 
 Because a static host cannot list a folder, `var/index.txt` lists the files, one
@@ -53,14 +53,14 @@ can `open()` them, but any change gives `Read-only file system`.
 | Navigation | `pwd cd ls tree` |
 | Files | `cat less head tail wc grep xxd img touch mkdir rmdir cp mv rm chmod download` |
 | Environment | `env export unset which` (`PATH`, `HOME`, `PWD`, `OLDPWD`…) |
-| Programs | `python`, `nano`, `sh`, `hello` and `upper` (WebAssembly) |
-| Misc | `man help echo clear history date whoami chuser colorscheme resetfs factory-reset` |
+| Programs | `python`, `nano`, `sh`, `cc` (C compiler), `wat2wasm` / `wasm2wat`, `hello` and `upper` (WebAssembly) |
+| Misc | `man help echo true false clear history date whoami chuser colorscheme resetfs factory-reset` |
 
 Files move between the real computer and the simulated one: `download FILE` (a folder
 becomes a `.zip`), and drag and drop onto the terminal copies files and folders into the
-current directory. Existing files are never overwritten, and the size limit is 2 MB per file.
+current directory. Existing files are never overwritten, and the size limit is 20 MB per file.
 
-The shell supports quoting, `$VAR`, `~`, globbing (`*.py`), pipes `|`,
+The shell supports quoting, `$VAR`, `$(command)`, `~`, globbing (`*.py`), pipes `|`,
 redirections `> >> < 2> 2>&1`, `;  &&  ||`, `NAME=value`, Tab completion,
 history (↑/↓), Ctrl+C, Ctrl+L. `/home/student/README.txt` is a guided tour.
 
@@ -145,9 +145,29 @@ and `man webterm.toml` are such pages for topics rather than commands. The `sys`
 **It works now.** `/bin/hello` and `/bin/upper` are WebAssembly binaries
 (`xxd /bin/hello` shows the `00 61 73 6d` magic number). Their source code,
 handwritten WebAssembly text, is in `/usr/src`. They run in a Web Worker
-through a small WASI layer (`src/workers/wasi-worker.js`) that provides
-arguments, environment, stdin/stdout/stderr, clocks, random numbers and exit
+through a WASI layer (`src/workers/wasi-worker.js`) that provides
+arguments, environment, stdin/stdout/stderr, files, clocks, random numbers and exit
 codes. They work in pipes (`echo hi | upper`), read the keyboard, and stop with Ctrl+C.
+Students can rebuild them: `wat2wasm hello.wat` (and `wasm2wat` shows any binary as
+text). These two use [WABT](https://github.com/WebAssembly/wabt), loaded from jsDelivr
+on first use (about 700 KB).
+
+**File access.** fd 3 is the preopened directory `/`, fd 4 is `.` (the current
+directory), as with `wasmtime --dir / --dir .`. When a program opens a file, its
+content is copied into the worker; reads and writes work on that copy, which is
+written back when the file is closed or the program ends. `stat`, `mkdir`, `unlink`,
+`rename` and reading a directory are sent to the page at once: the worker posts the
+request and sleeps (`Atomics.wait`) until the page's `FsServer` (`src/runtime.js`)
+has done it on the real file system. So the file system's rules apply (protected
+files, read-only `/var`), and changes are saved like any other. A file written by a
+program that starts with `\0asm` becomes executable, since WASI has no `chmod`.
+
+**A C compiler.** `/bin/cc` is [xcc](https://github.com/tyfkda/xcc) by tyfkda (MIT
+license), a small C compiler that is itself WebAssembly and writes WASI programs:
+`cc hello.c -o hello && ./hello`. Its headers are in `/usr/include` and its C library
+in `/usr/lib`, about 540 KB in all. They come from the bundle of xcc's online demo;
+`node tools/update-xcc.mjs` downloads the latest one (then `npm run build`). Its C
+library reports every failed `open()` as "No such file or directory".
 
 **Blocking input** is the hard part. A WASI program calls `fd_read` and expects
 to wait until the user types, but JavaScript in a page cannot block. The worker
@@ -171,11 +191,10 @@ clang --target=wasm32-wasi \     cargo build --target wasm32-wasip1 --release
   -O2 -o rootfs/bin/prog prog.c
 ```
 
-**Not done yet**: file access for WASI programs (`path_open`, `fd_read` on
-files, "preopened" directories). The approach would be the same as for Python:
-copy the files in, run, copy changes back. With that in place, real tools compiled to
-WASI (for example coreutils, Lua, or a C compiler like TinyCC) could replace
-the JavaScript commands one by one.
+Since WASI programs can use files, real tools compiled to WASI (for example
+Lua or coreutils) could replace the JavaScript commands one by one. Bigger
+compilers exist as WebAssembly too (Clang with `@yowasp/clang`, tens of MB), but
+Rust, Zig and Odin compilers do not run well in a browser yet.
 
 ## Deliberate simplifications
 

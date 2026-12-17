@@ -3,6 +3,7 @@
 // Supported syntax:
 //   cmd arg 'single quoted' "double $VAR" \escaped     words and quoting
 //   $VAR ${VAR} $? $# $0..$9 $@ ~                      expansions
+//   $(command)                                         command substitution
 //   *.py  file?.txt  [abc]*                            file name patterns (globbing)
 //   cmd > file   cmd >> file   cmd < file   2> 2>&1 &> redirections
 //   cmd1 | cmd2                                        pipes
@@ -91,7 +92,7 @@ export class Shell {
 
   async runLine(line) {
     try {
-      this.parse(this.tokenize(line)); // check the whole line before running any of it
+      this.check(line); // check the whole line before running any of it
     } catch (e) {
       if (!(e instanceof SyntaxError_)) throw e;
       this.stderr.write(`sh: syntax error: ${e.message}\n`);
@@ -104,13 +105,62 @@ export class Shell {
     let skip = false;
     for (const { text, op } of splitList(line)) {
       if (!skip) {
-        const [{ pipeline }] = this.parse(this.tokenize(text));
-        this.status = await this.runPipeline(pipeline);
+        this.substStatus = null;
+        const tokens = this.tokenize(await this.substitute(text));
+        if (this.substStatus === 130) { this.status = 130; break; } // Ctrl+C in $(...)
+        if (!tokens.length) this.status = this.substStatus ?? 0;   // "$(true)" alone: nothing left to run
+        else this.status = await this.runPipeline(this.parse(tokens)[0].pipeline);
         if (this.status === 130) break; // Ctrl+C stops the whole line
       }
       skip = (op === '&&' && this.status !== 0) || (op === '||' && this.status === 0);
     }
     return this.status;
+  }
+
+  // ---------------------------------------------------------------- command substitution
+
+  /** Throw a SyntaxError_ if `text` (and the commands inside its $(...)) cannot be parsed. */
+  check(text) {
+    let out = '', last = 0;
+    for (const sub of findSubstitutions(text)) {
+      if (sub.inner.trim()) this.check(sub.inner);
+      out += text.slice(last, sub.start) + 'x';
+      last = sub.end;
+    }
+    this.parse(this.tokenize(out + text.slice(last)));
+  }
+
+  /**
+   * Replace each $(command) by what the command prints. Unquoted, the output is
+   * cut into words at spaces and newlines, and nothing in it is special (a ";"
+   * in a file name does not start a new command); inside "..." it stays one word.
+   */
+  async substitute(text) {
+    const subs = findSubstitutions(text);
+    if (!subs.length) return text;
+    let out = '', last = 0;
+    for (const sub of subs) {
+      out += text.slice(last, sub.start);
+      const result = (await this.capture(sub.inner)).replace(/\n+$/, '');
+      if (this.substStatus === 130) return '';
+      out += sub.quoted
+        ? result.replace(/[\\"$`]/g, '\\$&')
+        : result.replace(/\s+/g, ' ').replace(/[^\w\s.\/,:@%+=-]/g, '\\$&');
+      last = sub.end;
+    }
+    return out + text.slice(last);
+  }
+
+  /** Run `line` in a sub-shell (its cd and variables do not last) and return its output. */
+  async capture(line) {
+    const out = new BufferOutput();
+    const sub = new Shell(this.kernel, {
+      env: { ...this.env }, cwd: this.cwd, stdin: this.stdin, stdout: out, stderr: this.stderr,
+    });
+    sub.positional = this.positional;
+    sub.status = this.status;
+    this.substStatus = line.trim() ? await sub.runLine(line) : 0;
+    return out.text();
   }
 
   // ---------------------------------------------------------------- lexer
@@ -312,7 +362,7 @@ export class Shell {
 
       if (!words.length) {
         Object.assign(this.env, assigns);
-        status = 0;
+        status = this.substStatus ?? 0; // x=$(cmd): the status of cmd
       } else {
         status = await this.kernel.spawn(words, {
           env: { ...this.env, ...assigns },
@@ -377,10 +427,8 @@ function splitList(line) {
     const c = line[i];
     if (c === '\\') { i++; continue; }
     if (c === "'") { i = line.indexOf("'", i + 1); continue; }
-    if (c === '"') {
-      for (i++; i < line.length && line[i] !== '"'; i++) if (line[i] === '\\') i++;
-      continue;
-    }
+    if (c === '"') { i = endOfDoubleQuotes(line, i + 1); continue; }
+    if (c === '$' && line[i + 1] === '(') { i = closingParen(line, i + 2); continue; }
     if (c === '#' && (i === 0 || /[\s;&|]/.test(line[i - 1]))) break;
     const op = line.startsWith('&&', i) ? '&&' : line.startsWith('||', i) ? '||' : c === ';' ? ';' : null;
     if (op) {
@@ -392,6 +440,55 @@ function splitList(line) {
   const rest = line.slice(start, line.length);
   if (rest.trim() && !/^\s*#/.test(rest)) parts.push({ text: rest, op: null });
   return parts.filter((p) => p.text.trim());
+}
+
+/** The top-level $(...) of `text`: [{ start, end, inner, quoted }]. */
+function findSubstitutions(text) {
+  const found = [];
+  let inDouble = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\\') { i++; continue; }
+    if (c === "'" && !inDouble) {
+      const j = text.indexOf("'", i + 1);
+      if (j < 0) break; // the tokenizer reports the missing quote
+      i = j; continue;
+    }
+    if (c === '"') { inDouble = !inDouble; continue; }
+    if (c === '#' && !inDouble && (i === 0 || /[\s;&|]/.test(text[i - 1]))) break; // a comment
+    if (c === '$' && text[i + 1] === '(') {
+      const end = closingParen(text, i + 2);
+      found.push({ start: i, end: end + 1, inner: text.slice(i + 2, end), quoted: inDouble });
+      i = end;
+    }
+  }
+  return found;
+}
+
+/** Index of the ")" that closes a "$(" whose content starts at i. */
+function closingParen(text, i) {
+  let depth = 1;
+  for (; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\\') { i++; continue; }
+    if (c === "'") { const j = text.indexOf("'", i + 1); if (j < 0) break; i = j; continue; }
+    if (c === '"') { i = endOfDoubleQuotes(text, i + 1); continue; }
+    if (c === '$' && text[i + 1] === '(') { i = closingParen(text, i + 2); continue; }
+    if (c === '(') depth++;
+    else if (c === ')' && --depth === 0) return i;
+  }
+  throw new SyntaxError_('missing closing ) of $(');
+}
+
+/** Index of the '"' that closes double quotes whose content starts at i. */
+function endOfDoubleQuotes(text, i) {
+  for (; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\\') { i++; continue; }
+    if (c === '"') return i;
+    if (c === '$' && text[i + 1] === '(') i = closingParen(text, i + 2);
+  }
+  throw new SyntaxError_('missing closing quote "');
 }
 
 function globToRegExp(part) {

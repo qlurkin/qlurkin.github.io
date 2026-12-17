@@ -7,9 +7,14 @@
 // it in the shared buffer and wakes the worker with Atomics.notify().
 // SharedArrayBuffer requires the page to be "cross-origin isolated"
 // (see serve.mjs and coi-sw.js).
+//
+// File access works the same way. A WASI program that opens, reads a
+// directory, deletes... sends a request (a "system call") to the page and
+// sleeps; FsServer below performs it on the real file system, with all its
+// rules (protected files, read-only /var), and wakes the program with the answer.
 
 import { InterruptError } from './tty.js';
-import { toBytes, bytesToData, normalize } from './vfs.js';
+import { toBytes, bytesToData, normalize, FsError } from './vfs.js';
 
 const STDIN_SIZE = 1 << 16;
 // ctrl[0] states
@@ -50,6 +55,124 @@ class StdinChannel {
   interrupt() { this.send(INTERRUPT); }
 }
 
+// ---------------------------------------------------------------- system calls
+
+const CALL_SIZE = 1 << 20; // answers bigger than this are sent in several parts
+
+/** The page's end of the system call channel. */
+class CallChannel {
+  constructor() {
+    this.ctrlBuf = new SharedArrayBuffer(8); // [state (0 waiting, 1 answered), length]
+    this.dataBuf = new SharedArrayBuffer(CALL_SIZE);
+    this.ctrl = new Int32Array(this.ctrlBuf);
+    this.data = new Uint8Array(this.dataBuf);
+    this.rest = null; // the end of a big answer, not sent yet
+  }
+  /** Answer with a JSON value and optional bytes: [json length][json][bytes]. */
+  answer(value, bytes = null) {
+    const json = new TextEncoder().encode(JSON.stringify(value ?? null));
+    const all = new Uint8Array(4 + json.length + (bytes?.length ?? 0));
+    new DataView(all.buffer).setUint32(0, json.length, true);
+    all.set(json, 4);
+    if (bytes) all.set(bytes, 4 + json.length);
+    this.rest = all;
+    this.more();
+  }
+  /** Send the next part of the answer (the worker asks again while parts remain). */
+  more() {
+    const part = this.rest.subarray(0, CALL_SIZE);
+    this.rest = this.rest.length > CALL_SIZE ? this.rest.subarray(CALL_SIZE) : null;
+    this.data.set(part);
+    Atomics.store(this.ctrl, 1, part.length + (this.rest ? 0x40000000 : 0)); // high bit: more to come
+    Atomics.store(this.ctrl, 0, 1);
+    Atomics.notify(this.ctrl, 0);
+  }
+}
+
+// WASI error numbers for our file system errors
+const WASI_ERRNO = {
+  ENOENT: 44, ENOTDIR: 54, EISDIR: 31, EEXIST: 20, ENOTEMPTY: 55, EINVAL: 28,
+  EACCES: 2, EBUSY: 10, EPERM: 63, EROFS: 69,
+};
+const isWasm = (b) => b.length >= 4 && b[0] === 0 && b[1] === 0x61 && b[2] === 0x73 && b[3] === 0x6d;
+
+/** Performs the file system calls of a WASI program. Paths are absolute. */
+class FsServer {
+  constructor(vfs) { this.vfs = vfs; }
+
+  handle(call, a, bytes) {
+    try {
+      return this[call](a, bytes);
+    } catch (e) {
+      if (e instanceof FsError) return { errno: WASI_ERRNO[e.code] ?? 28 };
+      throw e;
+    }
+  }
+
+  info(n) {
+    return { type: n.type, size: n.type === 'dir' ? 0 : toBytes(n.data).length, mtime: n.mtime ?? 0 };
+  }
+
+  stat({ path }) {
+    const n = this.vfs.lookup(path);
+    return n ? this.info(n) : { errno: WASI_ERRNO.ENOENT };
+  }
+
+  /** Open (and maybe create or empty) a file: returns its content. */
+  open({ path, create, excl, trunc, directory, write }) {
+    const vfs = this.vfs;
+    let n = vfs.lookup(path);
+    if (n && create && excl) return { errno: WASI_ERRNO.EEXIST };
+    if (!n) {
+      if (!create) return { errno: WASI_ERRNO.ENOENT };
+      vfs.writeFile(path, '');
+      n = vfs.lookup(path);
+    }
+    if (n.type === 'dir') return write ? { errno: WASI_ERRNO.EISDIR } : this.info(n);
+    if (directory) return { errno: WASI_ERRNO.ENOTDIR };
+    if (write) {
+      vfs.writable(path); // read-only /var: refuse at once, not when the file is closed
+      if (n.immutable) return { errno: WASI_ERRNO.EPERM };
+    }
+    if (trunc && toBytes(n.data).length) { vfs.writeFile(path, ''); n = vfs.lookup(path); }
+    return [this.info(n), toBytes(n.data)];
+  }
+
+  /** Save the content of a file that the program wrote (when it closes it). */
+  write({ path }, bytes) {
+    const n = this.vfs.lookup(path);
+    // A WebAssembly program written by a compiler becomes executable (WASI has no chmod).
+    const mode = isWasm(bytes) && (!n || !(n.mode & 0o111)) ? 0o755 : undefined;
+    this.vfs.writeFile(path, bytesToData(bytes), { mode });
+    return {};
+  }
+
+  readdir({ path }) {
+    const n = this.vfs.get(path);
+    if (n.type !== 'dir') return { errno: WASI_ERRNO.ENOTDIR };
+    return { entries: [...n.children].map(([name, c]) => [name, c.type]) };
+  }
+
+  mkdir({ path }) { this.vfs.mkdir(path); return {}; }
+  rmdir({ path }) { this.vfs.rm(path, { dirOnly: true }); return {}; }
+  unlink({ path }) {
+    if (this.vfs.isDir(path)) return { errno: WASI_ERRNO.EISDIR };
+    this.vfs.rm(path);
+    return {};
+  }
+  rename({ from, to }) {
+    // like the rename() system call: "to" is the new name, never a directory to move into
+    const target = this.vfs.lookup(to);
+    if (target?.type === 'dir') {
+      if (!this.vfs.isDir(from)) return { errno: WASI_ERRNO.EISDIR };
+      if (target.children.size) return { errno: WASI_ERRNO.ENOTEMPTY };
+      this.vfs.rm(to, { dirOnly: true });
+    }
+    this.vfs.rename(from, to);
+    return {};
+  }
+}
+
 function needIsolation(proc, what) {
   if (globalThis.crossOriginIsolated) return false;
   proc.stderr.write(
@@ -62,10 +185,12 @@ function needIsolation(proc, what) {
 
 // ---------------------------------------------------------------- WebAssembly
 
-export async function runWasm(proc, bytes, argv) {
+export async function runWasm(proc, bytes, argv, vfs) {
   if (needIsolation(proc, argv[0])) return 126;
   const worker = new Worker(new URL('./workers/wasi-worker.js', import.meta.url), { type: 'module' });
   const stdin = new StdinChannel();
+  const calls = new CallChannel();
+  const fs = new FsServer(vfs);
   return new Promise((resolve) => {
     const finish = (code) => {
       worker.terminate();
@@ -83,6 +208,13 @@ export async function runWasm(proc, bytes, argv) {
       if (m.type === 'out') proc.stdout.write(m.data);
       else if (m.type === 'err') proc.stderr.write(m.data);
       else if (m.type === 'stdin') stdin.serve(proc.stdin);
+      else if (m.type === 'more') calls.more();
+      else if (m.type === 'call') {
+        let r;
+        try { r = fs.handle(m.call, m.args, m.bytes); }
+        catch (e) { r = { errno: 29 }; console.error(e); } // EIO
+        if (Array.isArray(r)) calls.answer(r[0], r[1]); else calls.answer(r);
+      }
       else if (m.type === 'exit') finish(m.code);
     };
     worker.onerror = (e) => {
@@ -90,8 +222,9 @@ export async function runWasm(proc, bytes, argv) {
       finish(1);
     };
     worker.postMessage({
-      type: 'run', bytes, argv, env: proc.env,
+      type: 'run', bytes, argv, env: proc.env, cwd: proc.cwd,
       ctrl: stdin.ctrlBuf, data: stdin.dataBuf,
+      callCtrl: calls.ctrlBuf, callData: calls.dataBuf,
     });
   });
 }

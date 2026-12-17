@@ -286,8 +286,12 @@ export class VFS {
     }
   }
 
-  // ----- serialization (for localStorage) -----
-  toJSON() { return serialize(this.root, '/', this.mounts); } // mounts are not saved
+  // ----- serialization (mounts are not saved) -----
+  /** A plain object for JSON: binary files become base64 text. */
+  toJSON() { return serialize(this.root, '/', this.mounts, false); }
+  /** A plain object for IndexedDB: binary files stay bytes (Uint8Array). */
+  toObject() { return serialize(this.root, '/', this.mounts, true); }
+  /** Rebuild from toJSON() or toObject(). */
   static fromJSON(obj) { return new VFS(deserialize(obj)); }
 }
 
@@ -331,25 +335,26 @@ function removeContents(dir, path) {
   return blocked;
 }
 
-function serialize(n, path = '/', skip = new Map()) {
+function serialize(n, path, skip, raw) {
   if (n.type === 'file') {
     const out = { t: 'f', m: n.mode, at: n.mtime };
     if (n.immutable) out.i = 1;
     if (typeof n.data === 'string') out.s = n.data;
+    else if (raw) out.u = n.data;
     else out.b = bytesToBase64(n.data);
     return out;
   }
   const c = {};
   for (const [k, v] of n.children) {
     const p = joinPath(path, k);
-    if (!skip.has(p)) c[k] = serialize(v, p, skip);
+    if (!skip.has(p)) c[k] = serialize(v, p, skip, raw);
   }
   return { t: 'd', m: n.mode, at: n.mtime, c };
 }
 
 function deserialize(o) {
   if (o.t === 'f') {
-    const f = { type: 'file', mode: o.m, mtime: o.at, data: o.s !== undefined ? o.s : base64ToBytes(o.b) };
+    const f = { type: 'file', mode: o.m, mtime: o.at, data: o.s ?? (o.u ? new Uint8Array(o.u) : base64ToBytes(o.b)) };
     if (o.i) f.immutable = true;
     return f;
   }

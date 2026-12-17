@@ -7,11 +7,13 @@ import { Kernel, TtyInput, TtyOutput } from './kernel.js';
 import { Shell } from './shell.js';
 import { Config } from './config.js';
 import { setupDrop } from './drop.js';
+import * as storage from './storage.js';
 
-// Everything is saved in the browser's localStorage, which is shared by all the
-// pages of a web site. The keys include the folder of this page, so that two
-// copies of WebTerm on the same site (e.g. /webterm/ and /test/webterm/) do not
-// share their files. (At the root of a site the keys are simply "webterm:...".)
+// The files are saved in the browser's IndexedDB (see storage.js); the history
+// and the user name, which are small, in its localStorage. Both are shared by
+// all the pages of a web site, so the keys include the folder of this page:
+// two copies of WebTerm on the same site (e.g. /webterm/ and /test/webterm/) do
+// not share their files. (At the root of a site the keys are simply "webterm:...".)
 const FOLDER = new URL('.', location.href).pathname;
 const PREFIX = FOLDER === '/' ? 'webterm:' : `webterm:${FOLDER}:`;
 const FS_KEY = PREFIX + 'fs';
@@ -50,9 +52,19 @@ function imageToVfs(image) {
 
 const image = await fetch('rootfs.json', { cache: 'no-cache' }).then((r) => r.json());
 
+// IndexedDB, or localStorage if the browser refuses it (some private windows)
+const useIdb = await storage.available();
+let saved = null;
+try {
+  saved = useIdb ? await storage.get(FS_KEY) : null;
+  // Sessions from before IndexedDB were in localStorage: move them (once).
+  saved ??= JSON.parse(localStorage.getItem(FS_KEY));
+} catch (e) {
+  console.warn('Could not read the saved file system', e);
+}
+
 function loadSaved() {
   try {
-    const saved = JSON.parse(localStorage.getItem(FS_KEY));
     if (!saved) return null;
     const vfs = VFS.fromJSON(saved.root);
     // A newer version of the site: update the system files, keep the user's.
@@ -131,17 +143,35 @@ const varMount = await loadVar();
 const mountVar = () => { if (varMount) vfs.mount('/var', varMount.node, 'files from the web server (var/)'); };
 mountVar();
 
-let saveTimer = null;
+// Saving: right after a change, the whole file system is written. Only one
+// write runs at a time; changes made meanwhile are saved by the next one.
+let dirty = false;
+let saving = null;   // the running write loop, or null
 let warned = false;
-function save() {
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
+function diskFull() {
+  if (!warned) { warned = true; term.write('\r\n\x1b[33mwarning: the disk is full, changes are no longer saved\x1b[0m\r\n'); }
+}
+async function writeLoop() {
+  await null; // let the changes made in the same moment arrive first
+  while (dirty) {
+    dirty = false;
     try {
-      localStorage.setItem(FS_KEY, JSON.stringify({ version: image.version, root: vfs.toJSON() }));
+      if (useIdb) {
+        await storage.set(FS_KEY, { version: image.version, root: vfs.toObject() });
+        if (localStorage.getItem(FS_KEY)) localStorage.removeItem(FS_KEY); // moved to IndexedDB
+      } else {
+        localStorage.setItem(FS_KEY, JSON.stringify({ version: image.version, root: vfs.toJSON() }));
+      }
     } catch (e) {
-      if (!warned) { warned = true; term.write('\r\n\x1b[33mwarning: the disk is full, changes are no longer saved\x1b[0m\r\n'); }
+      console.warn(e);
+      diskFull();
     }
-  }, 300);
+  }
+  saving = null;
+}
+function save() {
+  dirty = true;
+  saving ??= writeLoop();
 }
 vfs.onChange(save);
 save();
@@ -171,7 +201,6 @@ const kernel = new Kernel({
   vfs, tty,
   hooks: {
     resetFs() {
-      localStorage.removeItem(FS_KEY);
       const fresh = imageToVfs(image);
       vfs.root = fresh.root;
       ensureHome(); // the user keeps their name: /home/student becomes their home again
@@ -198,12 +227,15 @@ const kernel = new Kernel({
       config.home = newHome;
       config.load();
     },
-    factoryReset() {
+    async factoryReset() {
       // Forget everything saved in this browser and restart the computer.
+      vfs.listeners.clear(); // do not save the current files again before the reload
+      dirty = false;
+      await saving;          // a write in progress must not come back after the removal
+      if (useIdb) await storage.remove(FS_KEY).catch(() => {});
       localStorage.removeItem(FS_KEY);
       localStorage.removeItem(HISTORY_KEY);
       localStorage.removeItem(USER_KEY);
-      vfs.listeners.clear(); // do not save the current files again before the reload
       location.reload();
     },
   },

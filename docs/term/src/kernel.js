@@ -157,7 +157,7 @@ export class Kernel {
     const data = node.data;
     const bytes = typeof data === 'string' ? null : data;
     if (bytes && bytes[0] === 0 && bytes[1] === 0x61 && bytes[2] === 0x73 && bytes[3] === 0x6d) {
-      return this.runForeground(proc, () => runWasm(proc, bytes, argv));
+      return this.runForeground(proc, () => runWasm(proc, bytes, argv, this.vfs));
     }
 
     const text = typeof data === 'string' ? data : new TextDecoder().decode(data);
