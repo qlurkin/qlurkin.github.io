@@ -7,6 +7,10 @@
 // A node with `immutable: true` is protected (like Linux's "chattr +i"): it
 // cannot be removed, replaced, renamed or chmod-ed, nor can a directory that
 // contains it be removed or moved. It keeps the repair commands always usable.
+//
+// A read-only "mount" (see mount()) attaches a tree from elsewhere (e.g. files
+// downloaded from the web server) at a path: nothing below it can change, and
+// it is not saved with the rest of the file system.
 
 export class FsError extends Error {
   constructor(code, path) {
@@ -25,6 +29,7 @@ export class FsError extends Error {
     EACCES: 'Permission denied',
     EBUSY: 'Device or resource busy',
     EPERM: 'Operation not permitted (protected file)',
+    EROFS: 'Read-only file system',
   };
 }
 
@@ -52,6 +57,25 @@ export class VFS {
   constructor(root = newDir()) {
     this.root = root;
     this.listeners = new Set();
+    this.mounts = new Map(); // path -> description, for read-only mounts
+  }
+
+  /** Throw EROFS if `abs` is inside a read-only mount. */
+  writable(abs) {
+    for (const m of this.mounts.keys()) {
+      if (abs === m || abs.startsWith(m + '/')) throw new FsError('EROFS', abs);
+    }
+  }
+
+  /** Attach the directory tree `node` at `abs`, read-only. */
+  mount(abs, node, description = '') {
+    this.mounts.delete(abs);
+    if (this.lookup(abs)) this.rm(abs, { recursive: true });
+    this.mkdir(dirname(abs), { parents: true });
+    const { parent, name } = this.parentOf(abs);
+    parent.children.set(name, node);
+    this.mounts.set(abs, description);
+    this.changed();
   }
 
   onChange(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
@@ -127,6 +151,7 @@ export class VFS {
 
   /** `force` and `immutable` are for the system only (loading the disk image). */
   writeFile(abs, data, { mode, append = false, immutable, force = false } = {}) {
+    if (!force) this.writable(abs);
     const { parent, name } = this.parentOf(abs);
     let n = parent.children.get(name);
     if (n && n.type === 'dir') throw new FsError('EISDIR', abs);
@@ -152,6 +177,7 @@ export class VFS {
   }
 
   touch(abs) {
+    this.writable(abs);
     const n = this.lookup(abs);
     if (n) { n.mtime = now(); this.changed(); }
     else this.writeFile(abs, '');
@@ -170,12 +196,14 @@ export class VFS {
     }
     const { parent, name } = this.parentOf(abs);
     if (parent.children.has(name)) throw new FsError('EEXIST', abs);
+    this.writable(abs);
     parent.children.set(name, newDir(mode));
     parent.mtime = now();
     this.changed();
   }
 
   rm(abs, { recursive = false, dirOnly = false } = {}) {
+    this.writable(abs);
     const { parent, name } = this.parentOf(abs);
     const n = parent.children.get(name);
     if (!n) throw new FsError('ENOENT', abs);
@@ -197,10 +225,12 @@ export class VFS {
     const node = this.get(src);
     if (dst === src) return;
     if (dst.startsWith(src + '/')) throw new FsError('EINVAL', dst);
+    this.writable(src);
     const locked = findImmutable(node, src);
     if (locked) throw new FsError('EPERM', locked);
     const target = this.lookup(dst);
     if (target && target.type === 'dir') dst = joinPath(dst, basename(src));
+    this.writable(dst);
     const { parent: dp, name: dn } = this.parentOf(dst);
     const existing = dp.children.get(dn);
     if (existing && existing.type === 'dir') throw new FsError('EISDIR', dst);
@@ -218,6 +248,7 @@ export class VFS {
     const target = this.lookup(dst);
     if (target && target.type === 'dir') dst = joinPath(dst, basename(src));
     if (dst === src || dst.startsWith(src + '/')) throw new FsError('EINVAL', dst);
+    this.writable(dst);
     const { parent, name } = this.parentOf(dst);
     const existing = parent.children.get(name);
     if (existing && existing.type === 'dir' && node.type !== 'dir') throw new FsError('EISDIR', dst);
@@ -229,6 +260,7 @@ export class VFS {
   }
 
   chmod(abs, mode) {
+    this.writable(abs);
     const n = this.get(abs);
     if (n.immutable) throw new FsError('EPERM', abs);
     n.mode = mode & 0o777;
@@ -255,7 +287,7 @@ export class VFS {
   }
 
   // ----- serialization (for localStorage) -----
-  toJSON() { return serialize(this.root); }
+  toJSON() { return serialize(this.root, '/', this.mounts); } // mounts are not saved
   static fromJSON(obj) { return new VFS(deserialize(obj)); }
 }
 
@@ -299,7 +331,7 @@ function removeContents(dir, path) {
   return blocked;
 }
 
-function serialize(n) {
+function serialize(n, path = '/', skip = new Map()) {
   if (n.type === 'file') {
     const out = { t: 'f', m: n.mode, at: n.mtime };
     if (n.immutable) out.i = 1;
@@ -308,7 +340,10 @@ function serialize(n) {
     return out;
   }
   const c = {};
-  for (const [k, v] of n.children) c[k] = serialize(v);
+  for (const [k, v] of n.children) {
+    const p = joinPath(path, k);
+    if (!skip.has(p)) c[k] = serialize(v, p, skip);
+  }
   return { t: 'd', m: n.mode, at: n.mtime, c };
 }
 

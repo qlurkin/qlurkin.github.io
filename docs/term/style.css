@@ -13,3 +13,43 @@ body {
   padding: 8px 0 8px 10px;
   overflow: hidden;
 }
+
+/* drag and drop (see src/drop.js) */
+.drop-overlay {
+  position: fixed;
+  inset: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 3px dashed rgba(255, 255, 255, 0.6);
+  border-radius: 14px;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  font: 600 20px system-ui, sans-serif;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.12s;
+  z-index: 10;
+}
+.drop-overlay.visible { opacity: 1; }
+.toast {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  max-width: min(520px, calc(100vw - 32px));
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: rgba(30, 30, 30, 0.92);
+  border-left: 4px solid #4caf50;
+  color: #fff;
+  font: 14px system-ui, sans-serif;
+  white-space: pre-line;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(8px);
+  transition: opacity 0.2s, transform 0.2s;
+  z-index: 11;
+}
+.toast.error { border-left-color: #f0a030; }
+.toast.visible { opacity: 1; transform: none; }

@@ -1,11 +1,12 @@
 // Boot sequence: create the terminal, load the disk image, start the shell.
 import { Terminal } from 'https://cdn.jsdelivr.net/npm/@xterm/xterm@6.0.0/lib/xterm.mjs';
 import { FitAddon } from 'https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.11.0/lib/addon-fit.mjs';
-import { VFS, base64ToBytes } from './vfs.js';
+import { VFS, base64ToBytes, bytesToData, dirname } from './vfs.js';
 import { Tty } from './tty.js';
 import { Kernel, TtyInput, TtyOutput } from './kernel.js';
 import { Shell } from './shell.js';
 import { Config } from './config.js';
+import { setupDrop } from './drop.js';
 
 // Everything is saved in the browser's localStorage, which is shared by all the
 // pages of a web site. The keys include the folder of this page, so that two
@@ -90,6 +91,46 @@ function ensureHome() {
 }
 ensureHome();
 
+// ---------------------------------------------------------------- /var
+// The files of the server's var/ folder, listed in var/index.txt, are
+// downloaded at each start and mounted read-only at /var. They are not saved
+// in the browser, so they do not use its limited storage.
+
+async function loadVar() {
+  let list;
+  try {
+    const r = await fetch('var/index.txt', { cache: 'no-cache' });
+    if (!r.ok) return null;
+    list = await r.text();
+  } catch {
+    return null;
+  }
+  const tree = new VFS();
+  const errors = [];
+  const paths = list.split('\n').map((l) => l.trim().replace(/^\/+/, ''))
+    .filter((l) => l && !l.startsWith('#') && !l.split('/').includes('..'));
+  await Promise.all(paths.map(async (p) => {
+    try {
+      if (p.endsWith('/')) { tree.mkdir('/' + p.slice(0, -1), { parents: true }); return; }
+      const r = await fetch('var/' + p.split('/').map(encodeURIComponent).join('/'), { cache: 'no-cache' });
+      if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
+      const bytes = new Uint8Array(await r.arrayBuffer());
+      // scripts (#!) and WebAssembly programs (\0asm) are executable
+      const exec = (bytes[0] === 0x23 && bytes[1] === 0x21) ||
+        (bytes[0] === 0 && bytes[1] === 0x61 && bytes[2] === 0x73 && bytes[3] === 0x6d);
+      tree.mkdir(dirname('/' + p), { parents: true });
+      tree.writeFile('/' + p, bytesToData(bytes), { mode: exec ? 0o755 : 0o644 });
+    } catch (e) {
+      errors.push(`/var/${p}: ${e.message}`);
+    }
+  }));
+  return { node: tree.root, errors };
+}
+
+const varMount = await loadVar();
+const mountVar = () => { if (varMount) vfs.mount('/var', varMount.node, 'files from the web server (var/)'); };
+mountVar();
+
 let saveTimer = null;
 let warned = false;
 function save() {
@@ -134,6 +175,7 @@ const kernel = new Kernel({
       const fresh = imageToVfs(image);
       vfs.root = fresh.root;
       ensureHome(); // the user keeps their name: /home/student becomes their home again
+      mountVar();
       vfs.changed();
       shell.cwd = HOME; shell.env.PWD = HOME;
     },
@@ -187,7 +229,20 @@ const shell = new Shell(kernel, {
 });
 
 if (vfs.isFile('/etc/motd')) term.write(vfs.readText('/etc/motd'));
+for (const e of varMount?.errors ?? []) term.write(`\x1b[33mwarning: could not load ${e}\x1b[0m\r\n`);
 document.getElementById('terminal').addEventListener('click', () => term.focus());
+// Files dropped on the terminal are copied into the current directory.
+setupDrop({
+  element: document.body,
+  vfs,
+  cwd: () => shell.cwd,
+  prettyPath: (p) => (p === HOME || p.startsWith(HOME + '/') ? '~' + p.slice(HOME.length) : p),
+});
+
+// When a program uses the mouse (e.g. minesweeper), the right button belongs to it.
+document.getElementById('terminal').addEventListener('contextmenu', (e) => {
+  if (term.modes.mouseTrackingMode !== 'none') e.preventDefault();
+});
 shell.repl();
 
 // handy for debugging from the browser console

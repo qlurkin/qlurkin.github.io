@@ -106,6 +106,7 @@ const ready = (async () => {
     },
   });
   py.runPython(RUNNER);
+  makeReadOnly(py.FS, '/var');
   return py;
 })();
 
@@ -113,6 +114,38 @@ ready.then(
   () => post({ type: 'ready' }),
   (e) => post({ type: 'failed', error: String(e?.message || e) }),
 );
+
+// ---- read-only /var
+// Emscripten's file system has no read-only mode, but it asks
+// FS.nodePermissions() before every change (create, write, delete, rename...).
+// Answering EROFS for anything below /var makes Python raise
+// OSError: Read-only file system, as it would on Linux.
+
+let readOnly = true; // lifted while we copy the files in
+const EROFS = 69;    // Emscripten's number for EROFS
+
+function makeReadOnly(FS, root) {
+  const inside = (p) => p === root || p.startsWith(root + '/');
+  const nodeInside = (node) => { try { return inside(FS.getPath(node)); } catch { return false; } };
+  const deny = () => { throw new FS.ErrnoError(EROFS); };
+  const permissions = FS.nodePermissions;
+  FS.nodePermissions = (node, perms) =>
+    (readOnly && perms.includes('w') && nodeInside(node) ? EROFS : permissions(node, perms));
+  // changes that do not ask for permission: chmod, truncate, attributes, times
+  for (const name of ['doChmod', 'doTruncate', 'doSetAttr']) {
+    const f = FS[name];
+    if (f) FS[name] = (...args) => {
+      const node = args.find((a) => a && typeof a === 'object' && 'mode' in a);
+      if (readOnly && node && nodeInside(node)) deny();
+      return f(...args);
+    };
+  }
+  const utime = FS.utime;
+  FS.utime = (path, ...rest) => {
+    if (readOnly && typeof path === 'string' && inside(path)) deny();
+    return utime(path, ...rest);
+  };
+}
 
 // ---- file synchronisation between the virtual file system and Pyodide's
 
@@ -154,9 +187,10 @@ onmessage = async (e) => {
   const FS = py.FS;
 
   let synced = true;
+  readOnly = false;
   try {
     FS.chdir('/'); // a directory in use cannot be removed
-    for (const root of ['/home', '/tmp']) { clearDir(FS, root); FS.mkdirTree(root); }
+    for (const root of ['/home', '/tmp', '/var']) { clearDir(FS, root); FS.mkdirTree(root); }
     for (const d of m.dirs) FS.mkdirTree(d);
     for (const [p, bytes] of m.files) {
       FS.mkdirTree(p.slice(0, p.lastIndexOf('/')) || '/');
@@ -166,6 +200,8 @@ onmessage = async (e) => {
   } catch (err) {
     synced = false;
     post({ type: 'err', data: `python: could not copy your files: ${err.message || err.name || err}\n` });
+  } finally {
+    readOnly = true;
   }
 
   let code;

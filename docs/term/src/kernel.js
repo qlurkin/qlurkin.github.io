@@ -302,6 +302,19 @@ export class Kernel {
         resetFs: () => kernel.hooks.resetFs?.(),
         factoryReset: () => kernel.hooks.factoryReset?.(),
         renameUser: (name) => kernel.hooks.renameUser?.(name),
+        mounts: () => [...vfs.mounts].map(([path, description]) => ({ path, description, readonly: true })),
+        /** Let the browser save `data` (string or bytes) as a file called `name` on the real computer. */
+        download: (name, data) => {
+          const blob = new Blob([typeof data === 'string' ? new TextEncoder().encode(data) : data], { type: 'application/octet-stream' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = name;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 60000);
+        },
         clearScreen: () => tty.write('\x1b[2J\x1b[3J\x1b[H'),
       },
 

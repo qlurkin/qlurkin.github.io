@@ -1,7 +1,0 @@
-#!js
-// whoami - print your user name
-// usage: whoami
-export default async function main(sys) {
-  sys.stdout.write((sys.env.USER || 'unknown') + '\n');
-  return 0;
-}

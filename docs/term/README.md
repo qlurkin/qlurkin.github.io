@@ -24,15 +24,41 @@ show up after a reload.
 cannot send the isolation headers, the small service worker `coi-sw.js` adds
 them; the page reloads itself once on the first visit. HTTPS (or localhost) is required.
 
+### Adding files without rebuilding: `var/`
+
+The `var/` folder of the web site is mounted **read-only at `/var`**. Its files are
+downloaded each time the page opens and are not stored in the browser, so they don't
+use its ~5 MB quota. Put exercises, data files and scripts there for students.
+Files starting with `#!` (scripts) or WebAssembly binaries are executable.
+
+Because a static host cannot list a folder, `var/index.txt` lists the files, one
+path per line, relative to `var/`:
+
+```
+README.txt
+examples/fizzbuzz.py
+data/cities.csv
+```
+
+Regenerate it with `npm run var`, or edit it by hand (for example in GitHub's web
+editor). The dev server regenerates it automatically. To publish, upload `var/`
+along with the other files. Without `var/index.txt` there is simply no `/var`.
+Students can read, run and copy these files (`mount` shows the mounts), and Python
+can `open()` them, but any change gives `Read-only file system`.
+
 ## What students get
 
 | | |
 |---|---|
 | Navigation | `pwd cd ls tree` |
-| Files | `cat head tail wc grep xxd touch mkdir rmdir cp mv rm chmod` |
+| Files | `cat head tail wc grep xxd img touch mkdir rmdir cp mv rm chmod download` |
 | Environment | `env export unset which` (`PATH`, `HOME`, `PWD`, `OLDPWD`…) |
 | Programs | `python`, `nano`, `sh`, `hello` and `upper` (WebAssembly) |
 | Misc | `help [CMD] echo clear history date whoami chuser colorscheme resetfs factory-reset` |
+
+Files move between the real computer and the simulated one: `download FILE` (a folder
+becomes a `.zip`), and drag and drop onto the terminal copies files and folders into the
+current directory. Existing files are never overwritten, and the size limit is 2 MB per file.
 
 The shell supports quoting, `$VAR`, `~`, globbing (`*.py`), pipes `|`,
 redirections `> >> < 2> 2>&1`, `;  &&  ||`, `NAME=value`, Tab completion,

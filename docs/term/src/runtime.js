@@ -133,7 +133,7 @@ function killPython() {
 function snapshot(vfs, extra) {
   const files = new Map();
   const dirs = new Set();
-  for (const root of ['/home', '/tmp', ...extra]) {
+  for (const root of ['/home', '/tmp', '/var', ...extra]) {
     vfs.walk(root, (p, n) => {
       if (n.type === 'dir') dirs.add(p);
       else files.set(p, toBytes(n.data));
@@ -146,6 +146,9 @@ const sameBytes = (a, b) => a.length === b.length && a.every((v, i) => v === b[i
 
 /** Apply the changes Python made to its copy of the files. */
 function applyChanges(vfs, before, after) {
+  // only /home and /tmp come back (Python may not change /var or other places)
+  const mine = (p) => /^\/(home|tmp)(\/|$)/.test(p);
+  before = { files: new Map([...before.files].filter(([p]) => mine(p))), dirs: new Set([...before.dirs].filter(mine)) };
   for (const d of after.dirs) if (!vfs.exists(d)) vfs.mkdir(d, { parents: true });
   for (const [p, bytes] of after.files) {
     const old = before.files.get(p);
