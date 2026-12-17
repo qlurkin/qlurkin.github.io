@@ -75,7 +75,7 @@ jeu basée sur un `DispatcherTimer`. La qualité graphique n'est pas évaluée.
 
   Le rapport sera inclus dans le dépôt GitHub au format **Markdown**.
 
-Les liens de vos dépôts sont à remettre pour le **18 décembre 2026** dans un
+Les liens de vos dépôts sont à remettre pour le **20 décembre 2026** dans un
 fichier Excel partagé sur le groupe Teams du cours. Tous les commits ultérieurs
 seront ignorés.
 
