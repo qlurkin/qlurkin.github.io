@@ -1,0 +1,33 @@
+# WebTerm configuration
+# Changes apply as soon as this file is saved.
+# Lines starting with # are comments.
+
+[terminal]
+# Name of a color scheme: a file in /etc/colorschemes (or in
+# ~/.config/colorschemes for your own), without ".toml".
+# List them with the command: colorscheme
+colorscheme = "catppuccin-mocha"
+
+font_size = 15
+cursor_blink = true
+cursor_style = "block"    # "block", "underline" or "bar"
+# font_family = "Menlo, monospace"
+
+[prompt]
+# The prompt is the text shown before each command. Special sequences:
+#   \u  user name             \h  computer name (from /etc/hostname)
+#   \w  current directory     \W  last part of the current directory
+#   \t  time                  \d  date
+#   \?  exit status of the last command (0 = success)
+#   \$  a $ sign              \n  start a new line
+# Colors and styles:
+#   {black} {red} {green} {yellow} {blue} {magenta} {cyan} {white}
+#   {bright_red} {bright_green} ... (bright versions)
+#   {bold} {dim} {italic} {underline} {reset}   or any color: {#ff8800}
+# Write it between 'single quotes' so that the backslashes are kept.
+format = '{bold}{green}\u@\h{reset}:{bold}{blue}\w{reset}\$ '
+
+# Other ideas, remove the # to try one (and put a # before the line above):
+# format = '{magenta}\W{reset} > '
+# format = '{dim}[\t]{reset} {cyan}\w{reset}\n{bold}{yellow}❯{reset} '
+# format = '\u in \w (last status: \?)\n\$ '

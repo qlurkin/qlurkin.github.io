@@ -1,0 +1,18 @@
+#!js
+// mkdir - make directories
+// usage: mkdir [-p] DIRECTORY...
+//   -p  also create the parent directories if needed, no error if it exists
+export default async function main(sys) {
+  const { opts, args } = sys.getopt(sys.argv.slice(1), 'p');
+  if (!args.length) { sys.stderr.write('mkdir: missing operand\n'); return 1; }
+  let status = 0;
+  for (const d of args) {
+    try {
+      sys.fs.mkdir(d, { parents: !!opts.p });
+    } catch (e) {
+      sys.stderr.write(`mkdir: cannot create directory '${d}': ${e.reason || e.message}\n`);
+      status = 1;
+    }
+  }
+  return status;
+}

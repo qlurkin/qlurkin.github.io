@@ -1,0 +1,23 @@
+#!js
+// sh - run a shell script (a file containing commands, one per line)
+// usage: sh FILE [ARG]...
+//        sh -c 'COMMANDS'
+// A script starting with the line #!/bin/sh can also be run directly
+// after making it executable: chmod +x script.sh  then  ./script.sh
+export default async function main(sys) {
+  const args = sys.argv.slice(1);
+  if (!sys.shell) return 1;
+  if (args[0] === '-c') {
+    if (args.length < 2) { sys.stderr.write('sh: -c: option requires an argument\n'); return 2; }
+    return sys.shell.runScript(args[1], ['sh', ...args.slice(2)]);
+  }
+  if (!args.length) { sys.stderr.write('usage: sh FILE [ARG]...  or  sh -c COMMANDS\n'); return 2; }
+  let text;
+  try {
+    text = sys.fs.readFile(args[0]);
+  } catch (e) {
+    sys.stderr.write(`sh: ${args[0]}: ${e.reason || e.message}\n`);
+    return 127;
+  }
+  return sys.shell.runScript(text, args);
+}

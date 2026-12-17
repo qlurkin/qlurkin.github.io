@@ -1,0 +1,86 @@
+#!js
+// ls - list directory contents
+// usage: ls [-a] [-l] [-1] [FILE]...
+//   -a  show hidden files too (names starting with a dot)
+//   -l  long format: type and permissions, size, date of last change
+//   -1  one name per line
+export default async function main(sys) {
+  const { opts, args } = sys.getopt(sys.argv.slice(1), 'al1');
+  const tty = sys.tty.isatty(sys.stdout);
+  const targets = args.length ? args : ['.'];
+  let status = 0;
+  const files = [], dirs = [];
+  for (const t of targets) {
+    try {
+      (sys.fs.stat(t).type === 'dir' ? dirs : files).push(t);
+    } catch (e) {
+      sys.stderr.write(`ls: cannot access '${t}': ${e.reason || e.message}\n`);
+      status = 2;
+    }
+  }
+
+  const paint = (name, st) => {
+    if (!tty) return name;
+    if (st.type === 'dir') return `\x1b[1;34m${name}\x1b[0m`;
+    if (st.executable) return `\x1b[1;32m${name}\x1b[0m`;
+    return name;
+  };
+
+  const show = (entries) => {
+    if (!entries.length) return;
+    if (opts.l) {
+      const width = Math.max(...entries.map((e) => String(e.st.size).length));
+      for (const e of entries) {
+        sys.stdout.write(`${modeString(e.st)} ${String(e.st.size).padStart(width)} ${formatDate(e.st.mtime)} ${paint(e.name, e.st)}\n`);
+      }
+    } else if (opts['1'] || !tty) {
+      for (const e of entries) sys.stdout.write(paint(e.name, e.st) + '\n');
+    } else {
+      sys.stdout.write(columns(entries, sys.tty.cols, paint) + '\n');
+    }
+  };
+
+  show(files.map((f) => ({ name: f, st: sys.fs.stat(f) })));
+  dirs.forEach((d, i) => {
+    if (targets.length > 1) sys.stdout.write(`${files.length || i ? '\n' : ''}${d}:\n`);
+    let names = sys.fs.readdir(d);
+    if (opts.a) names = ['.', '..', ...names];
+    else names = names.filter((n) => !n.startsWith('.'));
+    show(names.map((n) => ({ name: n, st: sys.fs.stat(d + '/' + n) })));
+  });
+  return status;
+}
+
+function modeString(st) {
+  let s = st.type === 'dir' ? 'd' : '-';
+  for (let shift = 6; shift >= 0; shift -= 3) {
+    const bits = (st.mode >> shift) & 7;
+    s += (bits & 4 ? 'r' : '-') + (bits & 2 ? 'w' : '-') + (bits & 1 ? 'x' : '-');
+  }
+  return s;
+}
+
+function formatDate(ms) {
+  const d = new Date(ms);
+  const month = d.toLocaleString('en', { month: 'short' });
+  const time = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  return `${month} ${String(d.getDate()).padStart(2)} ${time}`;
+}
+
+function columns(entries, width, paint) {
+  const w = Math.max(...entries.map((e) => e.name.length)) + 2;
+  const perRow = Math.max(1, Math.floor(width / w));
+  const rows = Math.ceil(entries.length / perRow);
+  const lines = [];
+  for (let r = 0; r < rows; r++) {
+    let line = '';
+    for (let c = 0; c < perRow; c++) {
+      const e = entries[c * rows + r];
+      if (!e) continue;
+      const last = c === perRow - 1 || !entries[(c + 1) * rows + r];
+      line += paint(e.name, e.st) + (last ? '' : ' '.repeat(w - e.name.length));
+    }
+    lines.push(line);
+  }
+  return lines.join('\n');
+}

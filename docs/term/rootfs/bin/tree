@@ -1,0 +1,32 @@
+#!js
+// tree - show a directory and everything inside it as a tree
+// usage: tree [-a] [DIRECTORY]
+//   -a  show hidden files too
+export default async function main(sys) {
+  const { opts, args } = sys.getopt(sys.argv.slice(1), 'a');
+  const root = args[0] ?? '.';
+  if (!sys.fs.isDir(root)) { sys.stderr.write(`tree: ${root}: not a directory\n`); return 1; }
+  const color = sys.tty.isatty(sys.stdout);
+  let dirs = 0, files = 0;
+  const paint = (name, st) => {
+    if (!color) return name;
+    if (st.type === 'dir') return `\x1b[1;34m${name}\x1b[0m`;
+    if (st.executable) return `\x1b[1;32m${name}\x1b[0m`;
+    return name;
+  };
+  const walk = (dir, prefix) => {
+    const names = sys.fs.readdir(dir).filter((n) => opts.a || !n.startsWith('.'));
+    names.forEach((name, i) => {
+      const last = i === names.length - 1;
+      const path = dir + '/' + name;
+      const st = sys.fs.stat(path);
+      sys.stdout.write(prefix + (last ? '└── ' : '├── ') + paint(name, st) + '\n');
+      if (st.type === 'dir') { dirs++; walk(path, prefix + (last ? '    ' : '│   ')); }
+      else files++;
+    });
+  };
+  sys.stdout.write(paint(root, sys.fs.stat(root)) + '\n');
+  walk(root, '');
+  sys.stdout.write(`\n${dirs} director${dirs === 1 ? 'y' : 'ies'}, ${files} file${files === 1 ? '' : 's'}\n`);
+  return 0;
+}

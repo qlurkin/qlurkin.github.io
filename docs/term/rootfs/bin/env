@@ -1,0 +1,19 @@
+#!js
+// env - print the environment variables, or run a command with a modified environment
+// usage: env
+//        env NAME=VALUE... COMMAND [ARG]...
+//
+// The environment is a list of NAME=VALUE pairs given to every program.
+// For example PATH tells the shell in which directories to look for commands.
+export default async function main(sys) {
+  const args = sys.argv.slice(1);
+  const env = { ...sys.env };
+  while (args.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(args[0])) {
+    const a = args.shift();
+    const i = a.indexOf('=');
+    env[a.slice(0, i)] = a.slice(i + 1);
+  }
+  if (args.length) return sys.exec(args, { env });
+  for (const [k, v] of Object.entries(env)) sys.stdout.write(`${k}=${v}\n`);
+  return 0;
+}

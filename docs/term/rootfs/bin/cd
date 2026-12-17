@@ -1,0 +1,32 @@
+#!js
+// cd - change the current directory
+// usage: cd [DIRECTORY]
+//   without argument, go to your home directory ($HOME)
+//   cd -   go back to the previous directory ($OLDPWD)
+//
+// Note: on a real Unix system cd cannot be a separate program, because a
+// program cannot change the current directory of the shell that started it.
+// That is why cd is "built into" real shells. This simulated computer lets
+// programs do it, so that cd can live in /bin like every other command.
+export default async function main(sys) {
+  const args = sys.argv.slice(1);
+  if (args.length > 1) {
+    sys.stderr.write('cd: too many arguments\n');
+    return 1;
+  }
+  let target = args[0] ?? sys.env.HOME ?? '/';
+  if (target === '-') {
+    target = sys.env.OLDPWD;
+    if (!target) { sys.stderr.write('cd: OLDPWD not set\n'); return 1; }
+    sys.stdout.write(target + '\n');
+  }
+  const old = sys.cwd;
+  try {
+    sys.chdir(target);
+  } catch (e) {
+    sys.stderr.write(`cd: ${target}: ${e.reason || e.message}\n`);
+    return 1;
+  }
+  sys.setenv('OLDPWD', old);
+  return 0;
+}

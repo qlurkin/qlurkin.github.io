@@ -1,0 +1,36 @@
+#!js
+// wc - count lines, words and characters
+// usage: wc [-l] [-w] [-c] [FILE]...
+//   -l  lines   -w  words   -c  characters (bytes)
+export default async function main(sys) {
+  const { opts, args } = sys.getopt(sys.argv.slice(1), 'lwc');
+  const all = !opts.l && !opts.w && !opts.c;
+  const list = args.length ? args : ['-'];
+  const total = [0, 0, 0];
+  let status = 0;
+  const show = (counts, name) => {
+    const cols = [];
+    if (all || opts.l) cols.push(counts[0]);
+    if (all || opts.w) cols.push(counts[1]);
+    if (all || opts.c) cols.push(counts[2]);
+    sys.stdout.write(cols.map((n) => String(n).padStart(7)).join(' ') + (name && name !== '-' ? ' ' + name : '') + '\n');
+  };
+  for (const f of list) {
+    let text;
+    try {
+      text = f === '-' ? await sys.stdin.readAll() : sys.fs.readFile(f);
+    } catch (e) {
+      sys.stderr.write(`wc: ${f}: ${e.reason || e.message}\n`);
+      status = 1; continue;
+    }
+    const counts = [
+      (text.match(/\n/g) || []).length,
+      (text.match(/\S+/g) || []).length,
+      new TextEncoder().encode(text).length,
+    ];
+    counts.forEach((n, i) => { total[i] += n; });
+    show(counts, f);
+  }
+  if (list.length > 1) show(total, 'total');
+  return status;
+}

@@ -1,0 +1,7 @@
+#!js
+// pwd - print the current (working) directory
+// usage: pwd
+export default async function main(sys) {
+  sys.stdout.write(sys.cwd + '\n');
+  return 0;
+}

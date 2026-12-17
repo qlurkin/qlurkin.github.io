@@ -1,0 +1,374 @@
+#!js
+// nano - a simple text editor
+// usage: nano [-l] [FILE]
+//   -l  show line numbers
+// Keys (^ means Ctrl):
+//   ^S save        ^O save as      ^X exit
+//   ^K cut line    ^U paste        ^F search
+//   ^G help        ^C where am I   arrows / Home / End / PgUp / PgDn move
+// Tab inserts 4 spaces; Enter keeps the indentation of the current line.
+
+const PASTE_ENTER = '\u0000paste-enter';
+
+export default async function main(sys) {
+  const { opts, args } = sys.getopt(sys.argv.slice(1), 'l');
+  if (!sys.tty.isatty(sys.stdout)) {
+    sys.stderr.write('nano: the output is not a terminal\n');
+    return 1;
+  }
+
+  // ------------------------------------------------------------ state
+  let filename = args[0] ?? '';
+  let lines = [''];
+  let message = '';
+  if (filename) {
+    if (sys.fs.exists(filename)) {
+      const st = sys.fs.stat(filename);
+      if (st.type === 'dir') { sys.stderr.write(`nano: ${filename}: Is a directory\n`); return 1; }
+      const text = sys.fs.readFile(filename);
+      const hadTabs = text.includes('\t');
+      lines = text.replace(/\r\n/g, '\n').replace(/\t/g, '    ').split('\n');
+      message = st.binary ? 'Warning: this is a binary file' : `Read ${countLines(text)} line${countLines(text) === 1 ? '' : 's'}`;
+      if (hadTabs) message += ' (tabs shown as 4 spaces)';
+    } else {
+      message = 'New File';
+    }
+  }
+  let cy = 0, cx = 0, wantX = 0;   // cursor line / column
+  let top = 0, left = 0;           // scrolling
+  let modified = false;
+  let cutBuffer = [];
+  let lastWasCut = false;
+  let prompt = null;               // { label, value, pos } while asking a question
+  let showHelp = false;
+  let lastSearch = '';
+
+  // ------------------------------------------------------------ keyboard
+  const queue = [];
+  let wake = null;
+  const release = sys.tty.raw((data) => {
+    const paste = data.length > 1 && /[\r\n]/.test(data) && !data.startsWith('\x1b');
+    for (const k of splitKeys(data)) queue.push(paste && (k === '\r' || k === '\n') ? PASTE_ENTER : k);
+    wake?.();
+  });
+  const nextKey = async () => {
+    while (!queue.length) await new Promise((r) => { wake = r; });
+    wake = null;
+    return queue.shift();
+  };
+
+  // ------------------------------------------------------------ drawing
+  const editRows = () => Math.max(1, sys.tty.rows - 4);
+  const gutter = () => (opts.l ? String(lines.length).length + 1 : 0);
+
+  function render() {
+    const rows = sys.tty.rows, cols = sys.tty.cols;
+    const g = gutter();
+    const width = Math.max(1, cols - g);
+    if (cy < top) top = cy;
+    if (cy >= top + editRows()) top = cy - editRows() + 1;
+    if (cx < left) left = cx;
+    if (cx >= left + width) left = cx - width + 1;
+
+    let out = '\x1b[?25l\x1b[H';
+    // title bar
+    const name = filename || 'New Buffer';
+    out += '\x1b[7m' + bar(cols, '  WebTerm nano', name, modified ? 'Modified  ' : '') + '\x1b[0m';
+    // text
+    if (showHelp) {
+      HELP.forEach((l, r) => { if (r < editRows()) out += `\x1b[${r + 2};1H\x1b[K${l.slice(0, cols)}`; });
+      for (let r = HELP.length; r < editRows(); r++) out += `\x1b[${r + 2};1H\x1b[K`;
+    } else {
+      for (let r = 0; r < editRows(); r++) {
+        const i = top + r;
+        out += `\x1b[${r + 2};1H\x1b[K`;
+        if (i >= lines.length) continue;
+        if (g) out += '\x1b[2m' + String(i + 1).padStart(g - 1) + ' \x1b[0m';
+        out += lines[i].slice(left, left + width).replace(/[\x00-\x1f\x7f]/g, '?');
+      }
+    }
+    // status line
+    out += `\x1b[${rows - 2};1H\x1b[K`;
+    if (prompt) {
+      const text = prompt.label + prompt.value;
+      out += '\x1b[7m' + text.slice(0, cols).padEnd(cols) + '\x1b[0m';
+    } else if (message) {
+      const m = `[ ${message} ]`.slice(0, cols);
+      out += ' '.repeat(Math.max(0, Math.floor((cols - m.length) / 2))) + '\x1b[7m' + m + '\x1b[0m';
+    }
+    // shortcuts
+    const help = prompt?.yesNo ? YESNO : prompt ? PROMPT_KEYS : showHelp ? [[['^X', 'Close help']], []] : KEYS;
+    out += `\x1b[${rows - 1};1H\x1b[K` + shortcuts(help[0], cols);
+    out += `\x1b[${rows};1H\x1b[K` + shortcuts(help[1], cols);
+    // cursor
+    if (prompt) out += `\x1b[${rows - 2};${Math.min(cols, prompt.label.length + prompt.pos + 1)}H`;
+    else out += `\x1b[${cy - top + 2};${g + cx - left + 1}H`;
+    out += '\x1b[?25h';
+    sys.tty.write(out);
+  }
+
+  // ------------------------------------------------------------ questions
+  async function ask(label, initial = '') {
+    prompt = { label, value: initial, pos: initial.length };
+    try {
+      for (;;) {
+        render();
+        const k = await nextKey();
+        const p = prompt;
+        if (k === '\r' || k === PASTE_ENTER) return p.value;
+        if (k === '\x03' || k === '\x1b') return null;
+        if (k === '\x7f' || k === '\b') {
+          if (p.pos > 0) { p.value = p.value.slice(0, p.pos - 1) + p.value.slice(p.pos); p.pos--; }
+        } else if (k === '\x1b[D') p.pos = Math.max(0, p.pos - 1);
+        else if (k === '\x1b[C') p.pos = Math.min(p.value.length, p.pos + 1);
+        else if (k === '\x1b[H' || k === '\x01') p.pos = 0;
+        else if (k === '\x1b[F' || k === '\x05') p.pos = p.value.length;
+        else if (printable(k)) { p.value = p.value.slice(0, p.pos) + k + p.value.slice(p.pos); p.pos += k.length; }
+      }
+    } finally {
+      prompt = null;
+    }
+  }
+
+  async function askYesNo(label) {
+    prompt = { label, value: '', pos: 0, yesNo: true };
+    try {
+      for (;;) {
+        render();
+        const k = (await nextKey()).toLowerCase();
+        if (k === 'y') return 'y';
+        if (k === 'n') return 'n';
+        if (k === '\x03') return null;
+      }
+    } finally {
+      prompt = null;
+    }
+  }
+
+  // ------------------------------------------------------------ actions
+  async function save(askName) {
+    let name = filename;
+    if (askName || !name) {
+      name = await ask('File Name to Write: ', name);
+      if (!name) { message = 'Cancelled'; return false; }
+    }
+    let text = lines.join('\n');
+    if (text && !text.endsWith('\n')) text += '\n';
+    try {
+      if (sys.fs.isDir(name)) throw { reason: 'Is a directory' };
+      sys.fs.writeFile(name, text);
+    } catch (e) {
+      message = `Error writing ${name}: ${e.reason || e.message}`;
+      return false;
+    }
+    filename = name;
+    modified = false;
+    const n = countLines(text);
+    message = `Wrote ${n} line${n === 1 ? '' : 's'}`;
+    return true;
+  }
+
+  async function search() {
+    const term = await ask(lastSearch ? `Search [${lastSearch}]: ` : 'Search: ');
+    if (term === null) { message = 'Cancelled'; return; }
+    const needle = term || lastSearch;
+    if (!needle) { message = 'Cancelled'; return; }
+    lastSearch = needle;
+    for (let n = 0; n <= lines.length; n++) {
+      const i = (cy + n) % lines.length;
+      const from = n === 0 ? cx + 1 : 0;
+      const j = lines[i].indexOf(needle, from);
+      if (j >= 0) {
+        if (n > 0 && i < cy) message = 'Search Wrapped';
+        cy = i; cx = wantX = j;
+        return;
+      }
+    }
+    message = `"${needle}" not found`;
+  }
+
+  const clampX = () => { cx = Math.min(wantX, lines[cy].length); };
+  const insertText = (s) => {
+    const l = lines[cy];
+    lines[cy] = l.slice(0, cx) + s + l.slice(cx);
+    cx += s.length; wantX = cx; modified = true;
+  };
+  const newline = (autoIndent) => {
+    let l = lines[cy];
+    // Enter on a line holding only indentation: do not leave spaces behind
+    if (autoIndent && /^ +$/.test(l.slice(0, cx)) && !l.slice(cx).trim()) { l = lines[cy] = ''; cx = 0; }
+    const indent = autoIndent ? l.match(/^\s*/)[0].slice(0, cx) : '';
+    lines.splice(cy, 1, l.slice(0, cx), indent + l.slice(cx));
+    cy++; cx = wantX = indent.length; modified = true;
+  };
+
+  function handle(k) {
+    const cut = k === '\x0b';
+    switch (k) {
+      case '\r': case '\n': newline(true); break;
+      case PASTE_ENTER: newline(false); break;
+      case '\x7f': case '\b':
+        if (cx > 0) {
+          const l = lines[cy];
+          // remove a whole indentation step when only spaces are before the cursor
+          const del = /^ +$/.test(l.slice(0, cx)) && cx % 4 === 0 ? 4 : 1;
+          lines[cy] = l.slice(0, cx - del) + l.slice(cx);
+          cx -= del;
+          modified = true;
+        } else if (cy > 0) {
+          cx = lines[cy - 1].length;
+          lines.splice(cy - 1, 2, lines[cy - 1] + lines[cy]);
+          cy--; modified = true;
+        }
+        wantX = cx;
+        break;
+      case '\x1b[3~':
+        if (cx < lines[cy].length) lines[cy] = lines[cy].slice(0, cx) + lines[cy].slice(cx + 1);
+        else if (cy < lines.length - 1) lines.splice(cy, 2, lines[cy] + lines[cy + 1]);
+        else break;
+        modified = true;
+        break;
+      case '\t': insertText(' '.repeat(4 - (cx % 4))); break;
+      case '\x1b[A': if (cy > 0) { cy--; clampX(); } break;
+      case '\x1b[B': if (cy < lines.length - 1) { cy++; clampX(); } break;
+      case '\x1b[D':
+        if (cx > 0) cx--; else if (cy > 0) { cy--; cx = lines[cy].length; }
+        wantX = cx; break;
+      case '\x1b[C':
+        if (cx < lines[cy].length) cx++; else if (cy < lines.length - 1) { cy++; cx = 0; }
+        wantX = cx; break;
+      case '\x1b[H': case '\x1bOH': case '\x1b[1~': case '\x01': cx = wantX = 0; break;
+      case '\x1b[F': case '\x1bOF': case '\x1b[4~': case '\x05': cx = wantX = lines[cy].length; break;
+      case '\x1b[5~': cy = Math.max(0, cy - editRows()); top = Math.max(0, top - editRows()); clampX(); break;
+      case '\x1b[6~': cy = Math.min(lines.length - 1, cy + editRows()); top += editRows(); clampX(); break;
+      case '\x0b': // ^K cut the current line
+        if (!lastWasCut) cutBuffer = [];
+        cutBuffer.push(lines[cy]);
+        if (lines.length > 1) lines.splice(cy, 1); else lines[0] = '';
+        if (cy >= lines.length) cy = lines.length - 1;
+        cx = wantX = 0; modified = true;
+        break;
+      case '\x15': // ^U paste
+        if (cutBuffer.length) {
+          lines.splice(cy, 0, ...cutBuffer);
+          cy += cutBuffer.length; cx = wantX = 0; modified = true;
+        }
+        break;
+      case '\x03': { // ^C cursor position
+        const pct = Math.round(((cy + 1) / lines.length) * 100);
+        message = `line ${cy + 1}/${lines.length} (${pct}%), col ${cx + 1}/${lines[cy].length + 1}`;
+        break;
+      }
+      case '\x0c': break; // ^L redraw
+      default:
+        if (printable(k)) insertText(k);
+    }
+    lastWasCut = cut;
+  }
+
+  // ------------------------------------------------------------ main loop
+  sys.tty.write('\x1b[?1049h'); // switch to the alternate screen
+  const offResize = sys.tty.onResize(() => render());
+  try {
+    render();
+    for (;;) {
+      const k = await nextKey();
+      if (showHelp) { showHelp = false; render(); continue; }
+      const hadMessage = message;
+      if (k === '\x18') {                       // ^X exit
+        if (!modified) break;
+        const a = await askYesNo('Save modified buffer?  ');
+        if (a === 'n') break;
+        if (a === 'y') { if (await save(!filename)) break; }
+        else message = 'Cancelled';
+      } else if (k === '\x13') await save(false);       // ^S
+      else if (k === '\x0f') await save(true);          // ^O
+      else if (k === '\x06' || k === '\x17') await search(); // ^F / ^W
+      else if (k === '\x07') showHelp = true;           // ^G
+      else handle(k);
+      if (message && message === hadMessage) message = '';
+      if (!queue.length) render();
+    }
+  } finally {
+    offResize();
+    release();
+    sys.tty.write('\x1b[?1049l');
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------- helpers
+
+const KEYS = [
+  [['^G', 'Help'], ['^S', 'Save'], ['^F', 'Search'], ['^K', 'Cut Line'], ['^C', 'Location']],
+  [['^X', 'Exit'], ['^O', 'Save As'], ['^A', 'Line Start'], ['^U', 'Paste'], ['^E', 'Line End']],
+];
+const PROMPT_KEYS = [[['Enter', 'Confirm']], [['^C', 'Cancel']]];
+const YESNO = [[[' Y', 'Yes']], [[' N', 'No'], ['^C', 'Cancel']]];
+
+const HELP = [
+  '',
+  '  WebTerm nano help',
+  '',
+  '  Type to insert text. The cursor is moved with the arrow keys.',
+  '  "^" means the Ctrl key: ^S is Ctrl+S.',
+  '',
+  '  ^S        save the file',
+  '  ^O        save the file under another name',
+  '  ^X        exit (asks to save if needed)',
+  '  ^K        cut the current line (repeat to cut several lines)',
+  '  ^U        paste the lines that were cut',
+  '  ^F        search for text (^F again then Enter: next match)',
+  '  ^C        show the cursor position',
+  '  ^A / ^E   go to the start / end of the line (also Home / End)',
+  '  PgUp/PgDn move one screen up / down',
+  '  Tab       insert 4 spaces',
+  '',
+  '  Press any key to go back to your file.',
+];
+
+function bar(cols, left, center, right) {
+  const line = Array(cols).fill(' ');
+  const put = (s, at) => { for (let i = 0; i < s.length && at + i < cols; i++) if (at + i >= 0) line[at + i] = s[i]; };
+  put(left, 0);
+  put(center, Math.max(left.length + 1, Math.floor((cols - center.length) / 2)));
+  put(right, cols - right.length);
+  return line.join('');
+}
+
+function shortcuts(items, cols) {
+  const slot = Math.max(8, Math.floor(cols / 5));
+  let out = '', used = 0;
+  for (const [key, label] of items) {
+    if (used + slot > cols && used) break;
+    const text = ` ${label}`.slice(0, slot - key.length).padEnd(slot - key.length);
+    out += `\x1b[7m${key}\x1b[0m${text}`;
+    used += slot;
+  }
+  return out;
+}
+
+function countLines(text) {
+  if (!text) return 0;
+  return text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
+}
+
+const printable = (k) => k.length > 0 && k[0] !== '\x1b' && k !== PASTE_ENTER && k.codePointAt(0) >= 32 && k !== '\x7f';
+
+function splitKeys(data) {
+  const keys = [];
+  let i = 0;
+  while (i < data.length) {
+    if (data[i] === '\x1b' && (data[i + 1] === '[' || data[i + 1] === 'O')) {
+      let j = i + 2;
+      while (j < data.length && !/[@-~]/.test(data[j])) j++;
+      keys.push(data.slice(i, j + 1)); i = j + 1;
+    } else if (data[i] === '\x1b' && i + 1 < data.length) {
+      keys.push(data.slice(i, i + 2)); i += 2;
+    } else {
+      const ch = String.fromCodePoint(data.codePointAt(i));
+      keys.push(ch); i += ch.length;
+    }
+  }
+  return keys;
+}

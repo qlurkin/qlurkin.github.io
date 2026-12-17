@@ -1,0 +1,358 @@
+// Virtual file system: an in-memory tree of directories and files.
+//
+// A node is either
+//   { type: 'dir',  mode, mtime, children: Map<name, node> }
+//   { type: 'file', mode, mtime, data: string | Uint8Array }
+// Text files hold a string, binary files (e.g. WebAssembly) a Uint8Array.
+// A node with `immutable: true` is protected (like Linux's "chattr +i"): it
+// cannot be removed, replaced, renamed or chmod-ed, nor can a directory that
+// contains it be removed or moved. It keeps the repair commands always usable.
+
+export class FsError extends Error {
+  constructor(code, path) {
+    super(`${path}: ${FsError.messages[code] || code}`);
+    this.code = code;
+    this.path = path;
+    this.reason = FsError.messages[code] || code;
+  }
+  static messages = {
+    ENOENT: 'No such file or directory',
+    ENOTDIR: 'Not a directory',
+    EISDIR: 'Is a directory',
+    EEXIST: 'File exists',
+    ENOTEMPTY: 'Directory not empty',
+    EINVAL: 'Invalid argument',
+    EACCES: 'Permission denied',
+    EBUSY: 'Device or resource busy',
+    EPERM: 'Operation not permitted (protected file)',
+  };
+}
+
+const now = () => Date.now();
+const newDir = (mode = 0o755) => ({ type: 'dir', mode, mtime: now(), children: new Map() });
+const newFile = (data = '', mode = 0o644) => ({ type: 'file', mode, mtime: now(), data });
+
+/** Turn `path` (absolute or relative to `cwd`) into a normalized absolute path. */
+export function normalize(path, cwd = '/') {
+  if (!path.startsWith('/')) path = (cwd.endsWith('/') ? cwd : cwd + '/') + path;
+  const out = [];
+  for (const part of path.split('/')) {
+    if (part === '' || part === '.') continue;
+    if (part === '..') out.pop();
+    else out.push(part);
+  }
+  return '/' + out.join('/');
+}
+
+export const dirname = (p) => { const i = p.lastIndexOf('/'); return i <= 0 ? '/' : p.slice(0, i); };
+export const basename = (p) => p.slice(p.lastIndexOf('/') + 1);
+export const joinPath = (a, b) => (a === '/' ? '/' + b : a + '/' + b);
+
+export class VFS {
+  constructor(root = newDir()) {
+    this.root = root;
+    this.listeners = new Set();
+  }
+
+  onChange(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
+  changed() { for (const fn of this.listeners) fn(); }
+
+  /** Return the node at absolute path `abs`, or null. */
+  lookup(abs) {
+    let node = this.root;
+    for (const part of abs.split('/')) {
+      if (!part) continue;
+      if (node.type !== 'dir') return null;
+      node = node.children.get(part);
+      if (!node) return null;
+    }
+    return node;
+  }
+
+  /** Like lookup, but throws a meaningful FsError. */
+  get(abs) {
+    let node = this.root;
+    let walked = '';
+    for (const part of abs.split('/')) {
+      if (!part) continue;
+      if (node.type !== 'dir') throw new FsError('ENOTDIR', walked);
+      walked += '/' + part;
+      node = node.children.get(part);
+      if (!node) throw new FsError('ENOENT', abs);
+    }
+    return node;
+  }
+
+  parentOf(abs) {
+    if (abs === '/') throw new FsError('EBUSY', abs);
+    const parent = this.get(dirname(abs));
+    if (parent.type !== 'dir') throw new FsError('ENOTDIR', dirname(abs));
+    return { parent, name: basename(abs) };
+  }
+
+  exists(abs) { return this.lookup(abs) !== null; }
+  isDir(abs) { return this.lookup(abs)?.type === 'dir'; }
+  isFile(abs) { return this.lookup(abs)?.type === 'file'; }
+
+  stat(abs) {
+    const n = this.get(abs);
+    return {
+      type: n.type,
+      mode: n.mode,
+      mtime: n.mtime,
+      size: n.type === 'dir' ? n.children.size : sizeOf(n.data),
+      binary: n.type === 'file' && typeof n.data !== 'string',
+      executable: (n.mode & 0o111) !== 0,
+      immutable: !!n.immutable,
+    };
+  }
+
+  readdir(abs) {
+    const n = this.get(abs);
+    if (n.type !== 'dir') throw new FsError('ENOTDIR', abs);
+    return [...n.children.keys()].sort();
+  }
+
+  readFile(abs) {
+    const n = this.get(abs);
+    if (n.type === 'dir') throw new FsError('EISDIR', abs);
+    return n.data;
+  }
+
+  /** Read a file as text (binary files are decoded leniently). */
+  readText(abs) {
+    const d = this.readFile(abs);
+    return typeof d === 'string' ? d : new TextDecoder().decode(d);
+  }
+
+  /** `force` and `immutable` are for the system only (loading the disk image). */
+  writeFile(abs, data, { mode, append = false, immutable, force = false } = {}) {
+    const { parent, name } = this.parentOf(abs);
+    let n = parent.children.get(name);
+    if (n && n.type === 'dir') throw new FsError('EISDIR', abs);
+    if (n && n.immutable && !force) throw new FsError('EPERM', abs);
+    if (!n) {
+      n = newFile('', mode ?? 0o644);
+      parent.children.set(name, n);
+      parent.mtime = now();
+    } else if (mode !== undefined) {
+      n.mode = mode;
+    }
+    if (append) {
+      const old = n.data;
+      n.data = typeof old === 'string' && typeof data === 'string'
+        ? old + data
+        : concatBytes(toBytes(old), toBytes(data));
+    } else {
+      n.data = data;
+    }
+    if (immutable !== undefined) n.immutable = immutable;
+    n.mtime = now();
+    this.changed();
+  }
+
+  touch(abs) {
+    const n = this.lookup(abs);
+    if (n) { n.mtime = now(); this.changed(); }
+    else this.writeFile(abs, '');
+  }
+
+  mkdir(abs, { parents = false, mode = 0o755 } = {}) {
+    if (parents) {
+      let cur = '/';
+      for (const part of abs.split('/').filter(Boolean)) {
+        cur = joinPath(cur, part);
+        const n = this.lookup(cur);
+        if (!n) this.mkdir(cur, { mode });
+        else if (n.type !== 'dir') throw new FsError('ENOTDIR', cur);
+      }
+      return;
+    }
+    const { parent, name } = this.parentOf(abs);
+    if (parent.children.has(name)) throw new FsError('EEXIST', abs);
+    parent.children.set(name, newDir(mode));
+    parent.mtime = now();
+    this.changed();
+  }
+
+  rm(abs, { recursive = false, dirOnly = false } = {}) {
+    const { parent, name } = this.parentOf(abs);
+    const n = parent.children.get(name);
+    if (!n) throw new FsError('ENOENT', abs);
+    if (dirOnly && n.type !== 'dir') throw new FsError('ENOTDIR', abs);
+    if (n.type === 'dir' && !recursive && !dirOnly) throw new FsError('EISDIR', abs);
+    if (n.type === 'dir' && dirOnly && n.children.size) throw new FsError('ENOTEMPTY', abs);
+    if (n.immutable) throw new FsError('EPERM', abs);
+    if (n.type === 'dir') {
+      // remove what can be removed; protected files (and their directories) stay
+      const blocked = removeContents(n, abs);
+      if (blocked) { this.changed(); throw new FsError('EPERM', blocked); }
+    }
+    parent.children.delete(name);
+    parent.mtime = now();
+    this.changed();
+  }
+
+  rename(src, dst) {
+    const node = this.get(src);
+    if (dst === src) return;
+    if (dst.startsWith(src + '/')) throw new FsError('EINVAL', dst);
+    const locked = findImmutable(node, src);
+    if (locked) throw new FsError('EPERM', locked);
+    const target = this.lookup(dst);
+    if (target && target.type === 'dir') dst = joinPath(dst, basename(src));
+    const { parent: dp, name: dn } = this.parentOf(dst);
+    const existing = dp.children.get(dn);
+    if (existing && existing.type === 'dir') throw new FsError('EISDIR', dst);
+    if (existing && existing.immutable) throw new FsError('EPERM', dst);
+    const { parent: sp, name: sn } = this.parentOf(src);
+    sp.children.delete(sn);
+    dp.children.set(dn, node);
+    sp.mtime = dp.mtime = now();
+    this.changed();
+  }
+
+  copy(src, dst, { recursive = false } = {}) {
+    const node = this.get(src);
+    if (node.type === 'dir' && !recursive) throw new FsError('EISDIR', src);
+    const target = this.lookup(dst);
+    if (target && target.type === 'dir') dst = joinPath(dst, basename(src));
+    if (dst === src || dst.startsWith(src + '/')) throw new FsError('EINVAL', dst);
+    const { parent, name } = this.parentOf(dst);
+    const existing = parent.children.get(name);
+    if (existing && existing.type === 'dir' && node.type !== 'dir') throw new FsError('EISDIR', dst);
+    const locked = existing && findImmutable(existing, dst);
+    if (locked) throw new FsError('EPERM', locked);
+    parent.children.set(name, cloneNode(node, false)); // a copy is not protected
+    parent.mtime = now();
+    this.changed();
+  }
+
+  chmod(abs, mode) {
+    const n = this.get(abs);
+    if (n.immutable) throw new FsError('EPERM', abs);
+    n.mode = mode & 0o777;
+    this.changed();
+  }
+
+  /** Replace (or create) the subtree at `abs` with a deep copy of `node`. */
+  graft(abs, node) {
+    if (abs === '/') { this.root = cloneNode(node); this.changed(); return; }
+    this.mkdir(dirname(abs), { parents: true });
+    const { parent, name } = this.parentOf(abs);
+    parent.children.set(name, cloneNode(node));
+    this.changed();
+  }
+
+  /** Walk all nodes below `abs`; calls fn(path, node). */
+  walk(abs, fn) {
+    const n = this.lookup(abs);
+    if (!n) return;
+    fn(abs, n);
+    if (n.type === 'dir') for (const [name, child] of n.children) {
+      this.walk(joinPath(abs, name), fn);
+    }
+  }
+
+  // ----- serialization (for localStorage) -----
+  toJSON() { return serialize(this.root); }
+  static fromJSON(obj) { return new VFS(deserialize(obj)); }
+}
+
+function cloneNode(n, keepImmutable = true) {
+  let c;
+  if (n.type === 'file') {
+    c = { ...n, data: typeof n.data === 'string' ? n.data : n.data.slice() };
+  } else {
+    c = { ...n, children: new Map() };
+    for (const [k, v] of n.children) c.children.set(k, cloneNode(v, keepImmutable));
+  }
+  if (!keepImmutable) delete c.immutable;
+  return c;
+}
+
+/** Path of the first protected node at or below `n`, or null. */
+function findImmutable(n, path) {
+  if (n.immutable) return path;
+  if (n.type === 'dir') {
+    for (const [name, child] of n.children) {
+      const p = findImmutable(child, joinPath(path, name));
+      if (p) return p;
+    }
+  }
+  return null;
+}
+
+/** Empty directory `dir`, except protected nodes. Returns the first protected path, or null. */
+function removeContents(dir, path) {
+  let blocked = null;
+  for (const [name, child] of [...dir.children]) {
+    const p = joinPath(path, name);
+    if (child.immutable) { blocked ??= p; continue; }
+    if (child.type === 'dir') {
+      const b = removeContents(child, p);
+      if (b) { blocked ??= b; continue; }
+    }
+    dir.children.delete(name);
+  }
+  if (blocked) dir.mtime = now();
+  return blocked;
+}
+
+function serialize(n) {
+  if (n.type === 'file') {
+    const out = { t: 'f', m: n.mode, at: n.mtime };
+    if (n.immutable) out.i = 1;
+    if (typeof n.data === 'string') out.s = n.data;
+    else out.b = bytesToBase64(n.data);
+    return out;
+  }
+  const c = {};
+  for (const [k, v] of n.children) c[k] = serialize(v);
+  return { t: 'd', m: n.mode, at: n.mtime, c };
+}
+
+function deserialize(o) {
+  if (o.t === 'f') {
+    const f = { type: 'file', mode: o.m, mtime: o.at, data: o.s !== undefined ? o.s : base64ToBytes(o.b) };
+    if (o.i) f.immutable = true;
+    return f;
+  }
+  const d = { type: 'dir', mode: o.m, mtime: o.at, children: new Map() };
+  for (const k of Object.keys(o.c)) d.children.set(k, deserialize(o.c[k]));
+  return d;
+}
+
+export function sizeOf(data) {
+  return typeof data === 'string' ? new TextEncoder().encode(data).length : data.length;
+}
+export function toBytes(data) {
+  return typeof data === 'string' ? new TextEncoder().encode(data) : data;
+}
+function concatBytes(a, b) {
+  const r = new Uint8Array(a.length + b.length);
+  r.set(a, 0); r.set(b, a.length);
+  return r;
+}
+export function bytesToBase64(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(s);
+}
+export function base64ToBytes(b64) {
+  const s = atob(b64);
+  const r = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) r[i] = s.charCodeAt(i);
+  return r;
+}
+
+/** Decode bytes to a string if they are valid UTF-8 text, else return the bytes. */
+export function bytesToData(bytes) {
+  try {
+    const s = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    if (!s.includes('\0')) return s;
+  } catch { /* binary */ }
+  return bytes;
+}

@@ -1,0 +1,194 @@
+// Boot sequence: create the terminal, load the disk image, start the shell.
+import { Terminal } from 'https://cdn.jsdelivr.net/npm/@xterm/xterm@6.0.0/lib/xterm.mjs';
+import { FitAddon } from 'https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.11.0/lib/addon-fit.mjs';
+import { VFS, base64ToBytes } from './vfs.js';
+import { Tty } from './tty.js';
+import { Kernel, TtyInput, TtyOutput } from './kernel.js';
+import { Shell } from './shell.js';
+import { Config } from './config.js';
+
+// Everything is saved in the browser's localStorage, which is shared by all the
+// pages of a web site. The keys include the folder of this page, so that two
+// copies of WebTerm on the same site (e.g. /webterm/ and /test/webterm/) do not
+// share their files. (At the root of a site the keys are simply "webterm:...".)
+const FOLDER = new URL('.', location.href).pathname;
+const PREFIX = FOLDER === '/' ? 'webterm:' : `webterm:${FOLDER}:`;
+const FS_KEY = PREFIX + 'fs';
+const HISTORY_KEY = PREFIX + 'history';
+const USER_KEY = PREFIX + 'user';
+const DEFAULT_USER = 'student';   // the disk image has /home/student
+
+// The user name (changed with the chuser command) and the home directory.
+let USER = localStorage.getItem(USER_KEY) || DEFAULT_USER;
+let HOME = `/home/${USER}`;
+
+// Colors, font and cursor come from ~/.config/webterm.toml (see config.js).
+const term = new Terminal({
+  convertEol: true,
+  scrollback: 5000,
+  theme: { background: '#1e1e2e' },
+});
+const fit = new FitAddon();
+term.loadAddon(fit);
+term.open(document.getElementById('terminal'));
+fit.fit();
+window.addEventListener('resize', () => fit.fit());
+term.focus();
+
+// ---------------------------------------------------------------- disk image
+
+/** rootfs.json (built by tools/build.mjs from the rootfs/ folder) -> VFS */
+function imageToVfs(image) {
+  const vfs = new VFS();
+  for (const e of image.entries) {
+    if (e.type === 'dir') vfs.mkdir(e.path, { parents: true, mode: e.mode });
+    else vfs.writeFile(e.path, e.text ?? base64ToBytes(e.base64), { mode: e.mode, immutable: !!e.immutable, force: true });
+  }
+  return vfs;
+}
+
+const image = await fetch('rootfs.json', { cache: 'no-cache' }).then((r) => r.json());
+
+function loadSaved() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(FS_KEY));
+    if (!saved) return null;
+    const vfs = VFS.fromJSON(saved.root);
+    // A newer version of the site: update the system files, keep the user's.
+    if (saved.version !== image.version) {
+      for (const e of image.entries) {
+        if (!/^\/(bin|usr|etc)(\/|$)/.test(e.path)) continue;
+        if (e.type === 'dir') { if (!vfs.isDir(e.path)) vfs.mkdir(e.path, { parents: true, mode: e.mode }); }
+        else vfs.writeFile(e.path, e.text ?? base64ToBytes(e.base64), { mode: e.mode, immutable: !!e.immutable, force: true });
+      }
+    }
+    // Sessions saved before ~/.config existed get the default configuration.
+    const imageHome = `/home/${DEFAULT_USER}`;
+    if (vfs.isDir(HOME) && !vfs.exists(`${HOME}/.config`)) {
+      for (const e of image.entries) {
+        if (!e.path.startsWith(`${imageHome}/.config`)) continue;
+        const path = HOME + e.path.slice(imageHome.length);
+        if (e.type === 'dir') vfs.mkdir(path, { parents: true, mode: e.mode });
+        else vfs.writeFile(path, e.text ?? base64ToBytes(e.base64), { mode: e.mode });
+      }
+    }
+    return vfs;
+  } catch (e) {
+    console.warn('Could not restore the saved file system', e);
+    return null;
+  }
+}
+
+let vfs = loadSaved() ?? imageToVfs(image);
+
+/** Make sure the home directory of the current user exists. */
+function ensureHome() {
+  if (vfs.isDir(HOME)) return;
+  const imageHome = `/home/${DEFAULT_USER}`;
+  if (HOME !== imageHome && vfs.isDir(imageHome)) vfs.rename(imageHome, HOME); // fresh image
+  else vfs.mkdir(HOME, { parents: true });
+}
+ensureHome();
+
+let saveTimer = null;
+let warned = false;
+function save() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    try {
+      localStorage.setItem(FS_KEY, JSON.stringify({ version: image.version, root: vfs.toJSON() }));
+    } catch (e) {
+      if (!warned) { warned = true; term.write('\r\n\x1b[33mwarning: the disk is full, changes are no longer saved\x1b[0m\r\n'); }
+    }
+  }, 300);
+}
+vfs.onChange(save);
+save();
+
+// ---------------------------------------------------------------- configuration
+
+const config = new Config(vfs, {
+  home: HOME,
+  apply(settings, theme) {
+    term.options.theme = theme;
+    term.options.fontSize = settings.font_size;
+    term.options.fontFamily = settings.font_family;
+    term.options.cursorBlink = settings.cursor_blink;
+    term.options.cursorStyle = settings.cursor_style;
+    document.documentElement.style.background = theme.background;
+    document.body.style.background = theme.background;
+    fit.fit();
+  },
+});
+config.load();
+vfs.onChange(() => config.schedule());
+
+// ---------------------------------------------------------------- start
+
+const tty = new Tty(term);
+const kernel = new Kernel({
+  vfs, tty,
+  hooks: {
+    resetFs() {
+      localStorage.removeItem(FS_KEY);
+      const fresh = imageToVfs(image);
+      vfs.root = fresh.root;
+      ensureHome(); // the user keeps their name: /home/student becomes their home again
+      vfs.changed();
+      shell.cwd = HOME; shell.env.PWD = HOME;
+    },
+    renameUser(name) {
+      const oldHome = HOME;
+      const newHome = `/home/${name}`;
+      if (vfs.isDir(oldHome)) vfs.rename(oldHome, newHome);
+      else vfs.mkdir(newHome, { parents: true });
+      USER = name;
+      HOME = newHome;
+      localStorage.setItem(USER_KEY, name);
+      // update the shell: variables and directories inside the old home
+      const move = (p) => (p === oldHome || p?.startsWith(oldHome + '/') ? newHome + p.slice(oldHome.length) : p);
+      shell.env.USER = name;
+      shell.env.HOME = newHome;
+      shell.cwd = move(shell.cwd);
+      shell.env.PWD = shell.cwd;
+      if (shell.env.OLDPWD) shell.env.OLDPWD = move(shell.env.OLDPWD);
+      shell.env.PATH = (shell.env.PATH || '').split(':').map(move).join(':');
+      config.home = newHome;
+      config.load();
+    },
+    factoryReset() {
+      // Forget everything saved in this browser and restart the computer.
+      localStorage.removeItem(FS_KEY);
+      localStorage.removeItem(HISTORY_KEY);
+      localStorage.removeItem(USER_KEY);
+      vfs.listeners.clear(); // do not save the current files again before the reload
+      location.reload();
+    },
+  },
+});
+
+let history = [];
+try { history = JSON.parse(localStorage.getItem(HISTORY_KEY)) || []; } catch { /* ignore */ }
+
+const shell = new Shell(kernel, {
+  env: {
+    HOME, USER, PATH: '/bin', PWD: HOME,
+    SHELL: '/bin/sh', TERM: 'xterm-256color', LANG: 'en_US.UTF-8',
+  },
+  cwd: HOME,
+  stdin: new TtyInput(tty),
+  stdout: new TtyOutput(tty),
+  stderr: new TtyOutput(tty),
+  history,
+  onHistory: (h) => localStorage.setItem(HISTORY_KEY, JSON.stringify(h.slice(-500))),
+  interactive: true,
+  prompt: () => config.prompt({ env: shell.env, cwd: shell.cwd, status: shell.status }),
+  messages: () => { config.load(); return config.takeMessages(); }, // re-read the configuration if it changed
+});
+
+if (vfs.isFile('/etc/motd')) term.write(vfs.readText('/etc/motd'));
+document.getElementById('terminal').addEventListener('click', () => term.focus());
+shell.repl();
+
+// handy for debugging from the browser console
+window.webterm = { term, vfs, kernel, shell, config };

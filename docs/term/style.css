@@ -1,0 +1,15 @@
+html, body {
+  margin: 0;
+  height: 100%;
+  background: #1e1e2e;
+}
+body {
+  display: flex;
+  flex-direction: column;
+}
+#terminal {
+  flex: 1;
+  min-height: 0;
+  padding: 8px 0 8px 10px;
+  overflow: hidden;
+}

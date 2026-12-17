@@ -1,0 +1,18 @@
+#!js
+// echo - print its arguments
+// usage: echo [-n] [-e] [TEXT]...
+//   -n  do not print a newline at the end
+//   -e  understand \n (newline) and \t (tab)
+export default async function main(sys) {
+  let args = sys.argv.slice(1);
+  let newline = true, escapes = false;
+  while (args.length && /^-[ne]+$/.test(args[0])) {
+    if (args[0].includes('n')) newline = false;
+    if (args[0].includes('e')) escapes = true;
+    args = args.slice(1);
+  }
+  let text = args.join(' ');
+  if (escapes) text = text.replace(/\\([nt\\])/g, (_, c) => ({ n: '\n', t: '\t', '\\': '\\' })[c]);
+  sys.stdout.write(text + (newline ? '\n' : ''));
+  return 0;
+}

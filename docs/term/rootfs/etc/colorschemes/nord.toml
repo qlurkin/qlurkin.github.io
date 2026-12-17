@@ -1,0 +1,30 @@
+# Nord
+# https://www.nordtheme.com
+
+name = "Nord"
+background = "#2e3440"
+foreground = "#d8dee9"
+cursor = "#d8dee9"
+selection = "#434c5e"
+
+# the 8 standard terminal colors
+[normal]
+black   = "#3b4252"
+red     = "#bf616a"
+green   = "#a3be8c"
+yellow  = "#ebcb8b"
+blue    = "#81a1c1"
+magenta = "#b48ead"
+cyan    = "#88c0d0"
+white   = "#e5e9f0"
+
+# their bright versions
+[bright]
+black   = "#4c566a"
+red     = "#bf616a"
+green   = "#a3be8c"
+yellow  = "#ebcb8b"
+blue    = "#81a1c1"
+magenta = "#b48ead"
+cyan    = "#8fbcbb"
+white   = "#eceff4"

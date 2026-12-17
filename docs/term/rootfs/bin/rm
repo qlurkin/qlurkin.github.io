@@ -1,0 +1,30 @@
+#!js
+// rm - remove files or directories
+// usage: rm [-r] [-f] FILE...
+//   -r  remove directories and everything they contain
+//   -f  ignore files that do not exist
+// Careful: there is no trash can, removed files are gone.
+export default async function main(sys) {
+  const { opts, args } = sys.getopt(sys.argv.slice(1), 'rRf');
+  const recursive = opts.r || opts.R;
+  if (!args.length) {
+    if (opts.f) return 0;
+    sys.stderr.write('rm: missing operand\n');
+    return 1;
+  }
+  let status = 0;
+  for (const f of args) {
+    if (sys.fs.resolve(f) === '/') { sys.stderr.write("rm: it is dangerous to operate recursively on '/'\n"); status = 1; continue; }
+    try {
+      if (sys.fs.isDir(f) && !recursive) throw { reason: 'Is a directory' };
+      sys.fs.rm(f, { recursive });
+    } catch (e) {
+      if (opts.f && !sys.fs.exists(f)) continue;
+      const reason = e.code === 'EPERM' && e.path !== sys.fs.resolve(f)
+        ? `it contains ${e.path}, which is protected` : e.reason || e.message;
+      sys.stderr.write(`rm: cannot remove '${f}': ${reason}\n`);
+      status = 1;
+    }
+  }
+  return status;
+}

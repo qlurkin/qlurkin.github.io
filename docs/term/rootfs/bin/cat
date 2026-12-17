@@ -1,0 +1,34 @@
+#!js
+// cat - print the content of files
+// usage: cat [-n] [FILE]...
+//   -n  number the lines
+//   without FILE, or when FILE is -, read the standard input
+export default async function main(sys) {
+  const { opts, args } = sys.getopt(sys.argv.slice(1), 'n');
+  let status = 0;
+  let lineNo = 0;
+  const out = (text) => {
+    if (!opts.n) { sys.stdout.write(text); return; }
+    const lines = text.split('\n');
+    const last = lines.pop();
+    for (const l of lines) sys.stdout.write(`${String(++lineNo).padStart(6)}\t${l}\n`);
+    if (last) sys.stdout.write(`${String(++lineNo).padStart(6)}\t${last}`);
+  };
+  for (const f of args.length ? args : ['-']) {
+    if (f === '-') { out(await sys.stdin.readAll()); continue; }
+    try {
+      const st = sys.fs.stat(f);
+      if (st.type === 'dir') throw { reason: 'Is a directory' };
+      if (st.binary) {
+        sys.stderr.write(`cat: ${f}: binary file, not text (try: xxd ${f})\n`);
+        status = 1;
+        continue;
+      }
+      out(sys.fs.readFile(f));
+    } catch (e) {
+      sys.stderr.write(`cat: ${f}: ${e.reason || e.message}\n`);
+      status = 1;
+    }
+  }
+  return status;
+}

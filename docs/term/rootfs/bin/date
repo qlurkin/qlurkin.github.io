@@ -1,0 +1,7 @@
+#!js
+// date - print the current date and time
+// usage: date
+export default async function main(sys) {
+  sys.stdout.write(new Date().toString().replace(/ \(.*\)$/, '') + '\n');
+  return 0;
+}

@@ -1,0 +1,37 @@
+#!js
+// head - print the first lines of files
+// usage: head [-n COUNT] [FILE]...
+//   -n COUNT  number of lines (default 10)
+export default async function main(sys) {
+  const { count, files } = parse(sys.argv.slice(1));
+  if (count === null) { sys.stderr.write('head: invalid number of lines\n'); return 1; }
+  let status = 0;
+  const list = files.length ? files : ['-'];
+  for (const [i, f] of list.entries()) {
+    let text;
+    try {
+      text = f === '-' ? await sys.stdin.readAll() : sys.fs.readFile(f);
+    } catch (e) {
+      sys.stderr.write(`head: cannot open '${f}': ${e.reason || e.message}\n`);
+      status = 1; continue;
+    }
+    if (list.length > 1) sys.stdout.write(`${i ? '\n' : ''}==> ${f} <==\n`);
+    const lines = text.split('\n');
+    if (lines[lines.length - 1] === '') lines.pop();
+    for (const l of lines.slice(0, count)) sys.stdout.write(l + '\n');
+  }
+  return status;
+}
+
+function parse(args) {
+  let count = 10;
+  const files = [];
+  for (let i = 0; i < args.length; i++) {
+    let m;
+    if (args[i] === '-n') count = toCount(args[++i]);
+    else if ((m = args[i].match(/^-n?(\d+)$/))) count = toCount(m[1]);
+    else files.push(args[i]);
+  }
+  return { count, files };
+}
+const toCount = (s) => (/^\d+$/.test(s ?? '') ? Number(s) : null);

@@ -1,0 +1,7 @@
+#!js
+// unset - remove environment variables
+// usage: unset NAME...
+export default async function main(sys) {
+  for (const name of sys.argv.slice(1)) sys.unsetenv(name);
+  return 0;
+}

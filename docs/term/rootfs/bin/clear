@@ -1,0 +1,7 @@
+#!js
+// clear - clear the terminal screen (shortcut: Ctrl+L)
+// usage: clear
+export default async function main(sys) {
+  sys.system.clearScreen();
+  return 0;
+}

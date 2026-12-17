@@ -1,0 +1,26 @@
+#!js
+// cp - copy files and directories
+// usage: cp [-r] SOURCE DEST
+//        cp [-r] SOURCE... DIRECTORY
+//   -r  copy directories and everything they contain
+export default async function main(sys) {
+  const { opts, args } = sys.getopt(sys.argv.slice(1), 'rR');
+  if (args.length < 2) { sys.stderr.write('cp: missing file operand\n'); return 1; }
+  const dest = args.pop();
+  if (args.length > 1 && !sys.fs.isDir(dest)) {
+    sys.stderr.write(`cp: target '${dest}' is not a directory\n`);
+    return 1;
+  }
+  let status = 0;
+  for (const src of args) {
+    try {
+      if (sys.fs.isDir(src) && !(opts.r || opts.R)) throw { reason: `-r not specified; omitting directory` };
+      sys.fs.copy(src, dest, { recursive: true });
+    } catch (e) {
+      if (e.code === 'EPERM') sys.stderr.write(`cp: cannot copy '${src}' to '${dest}': ${e.path} is protected\n`);
+      else sys.stderr.write(`cp: '${src}': ${e.reason || e.message}\n`);
+      status = 1;
+    }
+  }
+  return status;
+}

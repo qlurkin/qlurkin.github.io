@@ -1,0 +1,30 @@
+# Monokai
+# https://monokai.pro
+
+name = "Monokai"
+background = "#272822"
+foreground = "#f8f8f2"
+cursor = "#f8f8f0"
+selection = "#49483e"
+
+# the 8 standard terminal colors
+[normal]
+black   = "#272822"
+red     = "#f92672"
+green   = "#a6e22e"
+yellow  = "#f4bf75"
+blue    = "#66d9ef"
+magenta = "#ae81ff"
+cyan    = "#a1efe4"
+white   = "#f8f8f2"
+
+# their bright versions
+[bright]
+black   = "#75715e"
+red     = "#f92672"
+green   = "#a6e22e"
+yellow  = "#f4bf75"
+blue    = "#66d9ef"
+magenta = "#ae81ff"
+cyan    = "#a1efe4"
+white   = "#f9f8f5"
