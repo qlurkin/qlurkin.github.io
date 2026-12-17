@@ -51,10 +51,10 @@ can `open()` them, but any change gives `Read-only file system`.
 | | |
 |---|---|
 | Navigation | `pwd cd ls tree` |
-| Files | `cat head tail wc grep xxd img touch mkdir rmdir cp mv rm chmod download` |
+| Files | `cat less head tail wc grep xxd img touch mkdir rmdir cp mv rm chmod download` |
 | Environment | `env export unset which` (`PATH`, `HOME`, `PWD`, `OLDPWD`…) |
 | Programs | `python`, `nano`, `sh`, `hello` and `upper` (WebAssembly) |
-| Misc | `help [CMD] echo clear history date whoami chuser colorscheme resetfs factory-reset` |
+| Misc | `man help echo clear history date whoami chuser colorscheme resetfs factory-reset` |
 
 Files move between the real computer and the simulated one: `download FILE` (a folder
 becomes a `.zip`), and drag and drop onto the terminal copies files and folders into the
@@ -130,7 +130,10 @@ export default async function main(sys) {
 }
 ```
 
-The comment lines are what `help` and `help greet` display. The `sys` API:
+The comment lines are what `help` and `help greet` display, and `man greet` makes a
+manual page from them. For a fuller page, add a text file `rootfs/usr/share/man/greet`
+with sections in capitals (`NAME`, `SYNOPSIS`, `DESCRIPTION`, `EXAMPLES`…); `man hier`
+and `man webterm.toml` are such pages for topics rather than commands. The `sys` API:
 `argv env cwd stdin.{read,readLine,readAll} stdout.write stderr.write`,
 `fs.{resolve,exists,isDir,isFile,stat,readdir,readFile,readBytes,writeFile,appendFile,mkdir,rm,rmdir,rename,copy,chmod,touch,walk}`,
 `chdir setenv unsetenv which exec getopt onInterrupt`,

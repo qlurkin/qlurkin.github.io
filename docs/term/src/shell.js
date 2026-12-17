@@ -90,19 +90,25 @@ export class Shell {
   }
 
   async runLine(line) {
-    let list;
     try {
-      list = this.parse(this.tokenize(line));
+      this.parse(this.tokenize(line)); // check the whole line before running any of it
     } catch (e) {
       if (!(e instanceof SyntaxError_)) throw e;
       this.stderr.write(`sh: syntax error: ${e.message}\n`);
       this.status = 2;
       return this.status;
     }
-    for (const { pipeline, op } of list) {
-      this.status = await this.runPipeline(pipeline);
-      if (op === '&&' && this.status !== 0) break;
-      if (op === '||' && this.status === 0) break;
+    // Each command is expanded just before it runs, so that in "cd /tmp; echo $PWD"
+    // or "false; echo $?" the variables already have their new values.
+    // "a && b || c": when a fails, b is skipped but c runs.
+    let skip = false;
+    for (const { text, op } of splitList(line)) {
+      if (!skip) {
+        const [{ pipeline }] = this.parse(this.tokenize(text));
+        this.status = await this.runPipeline(pipeline);
+        if (this.status === 130) break; // Ctrl+C stops the whole line
+      }
+      skip = (op === '&&' && this.status !== 0) || (op === '||' && this.status === 0);
     }
     return this.status;
   }
@@ -361,6 +367,31 @@ export class Shell {
     if (common.length > typed.length) return { insert: common.slice(typed.length) };
     return { list: names.map((n) => n + (suffixOf(n) === '/' ? '/' : '')) };
   }
+}
+
+/** Cut a command line at the ; && || that are not quoted: [{ text, op }]. */
+function splitList(line) {
+  const parts = [];
+  let start = 0;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (c === '\\') { i++; continue; }
+    if (c === "'") { i = line.indexOf("'", i + 1); continue; }
+    if (c === '"') {
+      for (i++; i < line.length && line[i] !== '"'; i++) if (line[i] === '\\') i++;
+      continue;
+    }
+    if (c === '#' && (i === 0 || /[\s;&|]/.test(line[i - 1]))) break;
+    const op = line.startsWith('&&', i) ? '&&' : line.startsWith('||', i) ? '||' : c === ';' ? ';' : null;
+    if (op) {
+      parts.push({ text: line.slice(start, i), op });
+      i += op.length - 1;
+      start = i + 1;
+    }
+  }
+  const rest = line.slice(start, line.length);
+  if (rest.trim() && !/^\s*#/.test(rest)) parts.push({ text: rest, op: null });
+  return parts.filter((p) => p.text.trim());
 }
 
 function globToRegExp(part) {
