@@ -132,7 +132,7 @@ class FsServer {
     if (directory) return { errno: WASI_ERRNO.ENOTDIR };
     if (write) {
       vfs.writable(path); // read-only /var: refuse at once, not when the file is closed
-      if (n.immutable) return { errno: WASI_ERRNO.EPERM };
+      if (n.immutable && path !== '/dev/null') return { errno: WASI_ERRNO.EPERM };
     }
     if (trunc && toBytes(n.data).length) { vfs.writeFile(path, ''); n = vfs.lookup(path); }
     return [this.info(n), toBytes(n.data)];

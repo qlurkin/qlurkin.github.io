@@ -70,7 +70,7 @@ function loadSaved() {
     // A newer version of the site: update the system files, keep the user's.
     if (saved.version !== image.version) {
       for (const e of image.entries) {
-        if (!/^\/(bin|usr|etc)(\/|$)/.test(e.path)) continue;
+        if (!/^\/(bin|usr|etc|dev)(\/|$)/.test(e.path)) continue;
         if (e.type === 'dir') { if (!vfs.isDir(e.path)) vfs.mkdir(e.path, { parents: true, mode: e.mode }); }
         else vfs.writeFile(e.path, e.text ?? base64ToBytes(e.base64), { mode: e.mode, immutable: !!e.immutable, force: true });
       }

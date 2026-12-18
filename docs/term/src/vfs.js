@@ -60,6 +60,12 @@ export class VFS {
     this.mounts = new Map(); // path -> description, for read-only mounts
   }
 
+  /** True if `abs` is inside a read-only mount. */
+  readOnly(abs) {
+    for (const m of this.mounts.keys()) if (abs === m || abs.startsWith(m + '/')) return true;
+    return false;
+  }
+
   /** Throw EROFS if `abs` is inside a read-only mount. */
   writable(abs) {
     for (const m of this.mounts.keys()) {
@@ -126,6 +132,7 @@ export class VFS {
       mtime: n.mtime,
       size: n.type === 'dir' ? n.children.size : sizeOf(n.data),
       binary: n.type === 'file' && typeof n.data !== 'string',
+      readonly: this.readOnly(abs),
       executable: (n.mode & 0o111) !== 0,
       immutable: !!n.immutable,
     };
@@ -151,6 +158,7 @@ export class VFS {
 
   /** `force` and `immutable` are for the system only (loading the disk image). */
   writeFile(abs, data, { mode, append = false, immutable, force = false } = {}) {
+    if (abs === '/dev/null' && !force) return; // the bottomless bin: what is written there disappears
     if (!force) this.writable(abs);
     const { parent, name } = this.parentOf(abs);
     let n = parent.children.get(name);

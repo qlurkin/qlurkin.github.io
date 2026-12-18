@@ -50,19 +50,23 @@ can `open()` them, but any change gives `Read-only file system`.
 
 | | |
 |---|---|
-| Navigation | `pwd cd ls tree` |
-| Files | `cat less head tail wc grep xxd img touch mkdir rmdir cp mv rm chmod download` |
-| Environment | `env export unset which` (`PATH`, `HOME`, `PWD`, `OLDPWD`…) |
+| Navigation | `pwd cd ls tree find` |
+| Files | `cat less head tail xxd img touch mkdir rmdir cp mv rm chmod download basename dirname` |
+| Text | `wc grep sort uniq cut tr tee seq diff printf` |
+| Environment | `env export unset read which` (`PATH`, `HOME`, `PWD`, `OLDPWD`…) |
 | Programs | `python`, `nano`, `sh`, `cc` (C compiler), `wat2wasm` / `wasm2wat`, `hello` and `upper` (WebAssembly) |
-| Misc | `man help echo true false clear history date whoami chuser colorscheme resetfs factory-reset` |
+| Misc | `man help echo test [ true false clear history date whoami chuser colorscheme resetfs factory-reset` |
 
 Files move between the real computer and the simulated one: `download FILE` (a folder
 becomes a `.zip`), and drag and drop onto the terminal copies files and folders into the
 current directory. Existing files are never overwritten, and the size limit is 20 MB per file.
 
-The shell supports quoting, `$VAR`, `$(command)`, `~`, globbing (`*.py`), pipes `|`,
-redirections `> >> < 2> 2>&1`, `;  &&  ||`, `NAME=value`, Tab completion,
-history (↑/↓), Ctrl+C, Ctrl+L. `/home/student/README.txt` is a guided tour.
+The shell supports quoting, `$VAR`, `"$@"`, `$(command)`, `$((arithmetic))`, `~`,
+globbing (`*.py`), pipes `|`, redirections `> >> < 2> 2>&1 >&2` (and `/dev/null`),
+`;  &&  ||`, `NAME=value`, `if`/`elif`/`else`, `for`, `while`, `until`, `break`,
+`continue`, `exit`, multi-line commands (with a `> ` prompt), scripts (`sh FILE` or `#!/bin/sh`),
+Tab completion, history (↑/↓), Ctrl+C (also in loops), Ctrl+L. Not supported: functions,
+`case`, `( … )` groups, background jobs, here-documents. `/home/student/README.txt` is a guided tour.
 
 ## Configuration
 

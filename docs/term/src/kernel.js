@@ -120,7 +120,8 @@ export class Kernel {
     this.nextPid = 2;
     this.foreground = [];
     this.jsCache = new Map();
-    tty.onInterrupt = () => { for (const p of [...this.foreground]) p.interrupt(); };
+    this.interrupts = 0; // how many times Ctrl+C was pressed (shell loops watch it)
+    tty.onInterrupt = () => { this.interrupts++; for (const p of [...this.foreground]) p.interrupt(); };
   }
 
   /** Search the directories of PATH for an executable called `name`. */
