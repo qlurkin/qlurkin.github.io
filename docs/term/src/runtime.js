@@ -8,8 +8,8 @@
 // SharedArrayBuffer requires the page to be "cross-origin isolated"
 // (see serve.mjs and coi-sw.js).
 //
-// File access works the same way. A WASI program that opens, reads a
-// directory, deletes... sends a request (a "system call") to the page and
+// File access works the same way. A WASI program or Python that opens, reads
+// a directory, deletes... sends a request (a "system call") to the page and
 // sleeps; FsServer below performs it on the real file system, with all its
 // rules (protected files, read-only /var), and wakes the program with the answer.
 
@@ -96,7 +96,7 @@ const WASI_ERRNO = {
 };
 const isWasm = (b) => b.length >= 4 && b[0] === 0 && b[1] === 0x61 && b[2] === 0x73 && b[3] === 0x6d;
 
-/** Performs the file system calls of a WASI program. Paths are absolute. */
+/** Performs the file system calls of a WASI program or of Python. Paths are absolute. */
 class FsServer {
   constructor(vfs) { this.vfs = vfs; }
 
@@ -110,7 +110,7 @@ class FsServer {
   }
 
   info(n) {
-    return { type: n.type, size: n.type === 'dir' ? 0 : toBytes(n.data).length, mtime: n.mtime ?? 0 };
+    return { type: n.type, size: n.type === 'dir' ? 0 : toBytes(n.data).length, mtime: n.mtime ?? 0, mode: n.mode };
   }
 
   stat({ path }) {
@@ -154,6 +154,7 @@ class FsServer {
   }
 
   mkdir({ path }) { this.vfs.mkdir(path); return {}; }
+  chmod({ path, mode }) { this.vfs.chmod(path, mode); return {}; }
   rmdir({ path }) { this.vfs.rm(path, { dirOnly: true }); return {}; }
   unlink({ path }) {
     if (this.vfs.isDir(path)) return { errno: WASI_ERRNO.EISDIR };
@@ -171,6 +172,14 @@ class FsServer {
     this.vfs.rename(from, to);
     return {};
   }
+}
+
+/** Answer a system call from a worker. */
+function serveCall(fs, calls, m) {
+  let r;
+  try { r = fs.handle(m.call, m.args, m.bytes); }
+  catch (e) { r = { errno: 29 }; console.error(e); } // EIO
+  if (Array.isArray(r)) calls.answer(r[0], r[1]); else calls.answer(r);
 }
 
 function needIsolation(proc, what) {
@@ -209,12 +218,7 @@ export async function runWasm(proc, bytes, argv, vfs) {
       else if (m.type === 'err') proc.stderr.write(m.data);
       else if (m.type === 'stdin') stdin.serve(proc.stdin);
       else if (m.type === 'more') calls.more();
-      else if (m.type === 'call') {
-        let r;
-        try { r = fs.handle(m.call, m.args, m.bytes); }
-        catch (e) { r = { errno: 29 }; console.error(e); } // EIO
-        if (Array.isArray(r)) calls.answer(r[0], r[1]); else calls.answer(r);
-      }
+      else if (m.type === 'call') serveCall(fs, calls, m);
       else if (m.type === 'exit') finish(m.code);
     };
     worker.onerror = (e) => {
@@ -234,25 +238,44 @@ export async function runWasm(proc, bytes, argv, vfs) {
 // The Python worker is started once and kept: loading Pyodide takes a few seconds.
 let py = null;
 
-function pythonWorker() {
+function pythonWorker(vfs) {
   if (py) return py;
   const worker = new Worker(new URL('./workers/python-worker.js', import.meta.url), { type: 'module' });
   py = {
     worker,
     stdin: new StdinChannel(),
     interrupt: new Uint8Array(new SharedArrayBuffer(1)),
+    calls: new CallChannel(), // Python's file system calls (see WEBTERM_FS in the worker)
     ready: false,
     failed: null,
     onmessage: null,
   };
   const me = py;
+  const fs = new FsServer(vfs);
   worker.onmessage = (e) => {
+    if (e.data.type === 'call' && e.data.call === 'turtle') {
+      // a turtle command Python waits for: the running program's handler answers it
+      if (me.onmessage) me.onmessage({ type: 'turtle-call', data: e.data.args.data });
+      else me.calls.answer({ closed: true });
+      return;
+    }
+    if (e.data.type === 'call' && e.data.call === 'page') {
+      // keyboard and terminal requests (see webterm.raw_mode...): the running program's handler
+      if (me.onmessage) me.onmessage({ type: 'page-call', args: e.data.args });
+      else me.calls.answer({ keys: '', cols: 80, rows: 24 });
+      return;
+    }
+    if (e.data.type === 'call') { serveCall(fs, me.calls, e.data); return; }
+    if (e.data.type === 'more') { me.calls.more(); return; }
     if (e.data.type === 'ready') me.ready = true;
     if (e.data.type === 'failed') me.failed = e.data.error;
     me.onmessage?.(e.data);
   };
   worker.onerror = (e) => { me.failed = e.message || 'worker error'; me.onmessage?.({ type: 'failed', error: me.failed }); };
-  worker.postMessage({ type: 'init', ctrl: py.stdin.ctrlBuf, data: py.stdin.dataBuf, interrupt: py.interrupt.buffer });
+  worker.postMessage({
+    type: 'init', ctrl: py.stdin.ctrlBuf, data: py.stdin.dataBuf, interrupt: py.interrupt.buffer,
+    callCtrl: py.calls.ctrlBuf, callData: py.calls.dataBuf,
+  });
   return py;
 }
 
@@ -262,54 +285,13 @@ function killPython() {
   py = null;
 }
 
-/** The directories Python gets a copy of, and those whose changes come back. */
+/** The directories of the file system Python sees (its own /dev and /lib stay). */
 function pythonRoots(vfs) {
-  const mounts = [...vfs.mounts.keys()];
-  return {
-    roots: ['/home', '/tmp', ...mounts],
-    back: ['/home', '/tmp', ...mounts.filter((m) => !vfs.readOnly(m))],
-    readOnly: mounts.filter((m) => vfs.readOnly(m)),
-  };
+  return [...vfs.root.children].filter(([name, n]) => n.type === 'dir' && !['dev', 'lib', 'proc'].includes(name))
+    .map(([name]) => '/' + name);
 }
 
-/** Copy the user's files (/home, /tmp and the mounts) so Python can open() them. */
-function snapshot(vfs, extra) {
-  const files = new Map();
-  const dirs = new Set();
-  for (const root of [...pythonRoots(vfs).roots, ...extra]) {
-    vfs.walk(root, (p, n) => {
-      if (n.type === 'dir') dirs.add(p);
-      else files.set(p, toBytes(n.data));
-    });
-  }
-  return { files, dirs };
-}
-
-const sameBytes = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
-
-/** Apply the changes Python made to its copy of the files. */
-function applyChanges(vfs, before, after) {
-  // only /home, /tmp and the writable mounts come back (Python may not change /var or other places)
-  const { back } = pythonRoots(vfs);
-  const mine = (p) => back.some((r) => p === r || p.startsWith(r + '/'));
-  before = { files: new Map([...before.files].filter(([p]) => mine(p))), dirs: new Set([...before.dirs].filter(mine)) };
-  for (const d of after.dirs) if (!vfs.exists(d)) vfs.mkdir(d, { parents: true });
-  for (const [p, bytes] of after.files) {
-    const old = before.files.get(p);
-    if (!old || !sameBytes(old, bytes)) {
-      const mode = vfs.lookup(p)?.mode;
-      vfs.writeFile(p, bytesToData(bytes), mode === undefined ? {} : { mode });
-    }
-  }
-  for (const p of before.files.keys()) {
-    if (!after.files.has(p) && vfs.isFile(p)) vfs.rm(p);
-  }
-  for (const d of [...before.dirs].sort((a, b) => b.length - a.length)) {
-    if (!after.dirs.has(d) && !back.includes(d) && vfs.isDir(d)) vfs.rm(d, { recursive: true });
-  }
-}
-
-export async function runPython(proc, args, vfs) {
+export async function runPython(proc, args, vfs, size = { cols: 80, rows: 24, wm: null }) {
   if (needIsolation(proc, 'python')) return 126;
 
   // Work out what to run from the command line.
@@ -337,27 +319,29 @@ export async function runPython(proc, args, vfs) {
     mode = 'file'; target = normalize(args[0], proc.cwd); argv = args;
   }
 
-  const p = pythonWorker();
+  const p = pythonWorker(vfs);
   if (!p.ready && !p.failed) proc.stderr.write('\x1b[2mLoading Python (WebAssembly)…\x1b[0m');
 
-  const extra = [];
-  if (mode === 'file' && !/^\/(home|tmp)\//.test(target)) extra.push(target);
-  const before = snapshot(vfs, extra);
   p.stdin.reset();
   p.interrupt[0] = 0;
 
   return new Promise((resolve) => {
     let watchdog = null;
+    let rawKeys = '';   // keys pressed in raw mode, not read yet
+    let endRaw = null;  // leaves raw mode
     const done = (code) => {
       clearTimeout(watchdog);
+      endRaw?.(); // a program that forgot to leave raw mode
       off();
       p.onmessage = null;
       resolve(code);
     };
+    let interruptPython;
     const off = (() => {
-      const h = () => {
+      const h = interruptPython = () => {
         // Ask Python to raise KeyboardInterrupt...
         p.interrupt[0] = 2;
+        size.turtle?.interrupt(); // (a turtle drawing it waits for ends at once)
         p.stdin.interrupt();
         // ...and if it does not react, stop the worker.
         clearTimeout(watchdog);
@@ -381,20 +365,42 @@ export async function runPython(proc, args, vfs) {
       }
       else if (m.type === 'out') proc.stdout.write(m.data);
       else if (m.type === 'err') proc.stderr.write(m.data);
+      else if (m.type === 'status') { if (proc.stderr.isTTY) proc.stderr.write(m.data ? `\r\x1b[2m${m.data.slice(0, size.cols - 1)}\x1b[0m\x1b[K` : '\r\x1b[K'); }
       else if (m.type === 'stdin') { clearTimeout(watchdog); p.stdin.serve(proc.stdin); }
-      else if (m.type === 'exit') {
-        if (m.files) {
-          const after = { files: new Map(m.files), dirs: new Set(m.dirs) };
-          try { applyChanges(vfs, before, after); } catch (e) { console.error(e); }
+      else if (m.type === 'image') size.wm?.showImage(m);
+      else if (m.type === 'turtle') size.turtle?.post(JSON.parse(m.data));
+      else if (m.type === 'page-call') {
+        const a = m.args;
+        if (a.what === 'raw') {
+          endRaw?.();
+          endRaw = null;
+          rawKeys = '';
+          if (a.on) {
+            endRaw = size.tty.setRaw((d) => {
+              // Ctrl+C still stops the program (it would hang if it stopped reading the keys)
+              if (d.includes('\x03')) { d = d.replaceAll('\x03', ''); interruptPython(); }
+              rawKeys += d;
+            });
+          }
+          p.calls.answer({});
+        } else if (a.what === 'keys') {
+          p.calls.answer({ keys: rawKeys });
+          rawKeys = '';
+        } else {
+          p.calls.answer([size.tty.cols, size.tty.rows]);
         }
-        done(m.code);
       }
+      else if (m.type === 'turtle-call') {
+        (size.turtle ? size.turtle.call(JSON.parse(m.data)) : Promise.resolve({ closed: true }))
+          .then((r) => p.calls.answer(r));
+      }
+      else if (m.type === 'exit') done(m.code);
     };
     if (p.failed) { p.onmessage({ type: 'failed', error: p.failed }); return; }
 
     p.worker.postMessage({
-      type: 'run', mode, target, argv, cwd: proc.cwd, env: { ...proc.env },
-      files: [...before.files], dirs: [...before.dirs], ...pythonRoots(vfs),
+      type: 'run', mode, target, argv, cwd: proc.cwd, env: { ...proc.env }, roots: pythonRoots(vfs),
+      term: { cols: size.cols, rows: size.rows, tty: !!proc.stdout.isTTY, dpr: globalThis.devicePixelRatio || 1 },
     });
   });
 }

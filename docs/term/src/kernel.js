@@ -282,6 +282,15 @@ export class Kernel {
       /** Called when the user presses Ctrl+C (instead of stopping the program). */
       onInterrupt(fn) { proc.interruptHandlers.add(fn); return () => proc.interruptHandlers.delete(fn); },
 
+      /** Windows over the terminal, to show graphics (see wm.js). */
+      gui: kernel.hooks.wm && {
+        /** open({ title, width, height, key }) -> { body (an HTML element), setTitle, close, onClose, closed } */
+        open: (o) => kernel.hooks.wm.open(o),
+        /** showImage({ title, src (an image URL), width, height, key }) */
+        showImage: (o) => kernel.hooks.wm.showImage(o),
+        closeAll: () => kernel.hooks.wm.closeAll(),
+      },
+
       tty: {
         isatty: (stream) => !!stream?.isTTY,
         get cols() { return tty.cols; },
@@ -322,7 +331,7 @@ export class Kernel {
       },
 
       runtime: {
-        python: (args) => runPython(proc, args, vfs),
+        python: (args) => runPython(proc, args, vfs, { cols: tty.cols, rows: tty.rows, wm: kernel.hooks.wm, turtle: kernel.hooks.turtle, tty }),
       },
 
       /** Split options from operands: getopt(['-la', 'x'], 'al') -> { opts: {l,a}, args: ['x'] } */

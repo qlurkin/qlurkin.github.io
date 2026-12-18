@@ -9,6 +9,8 @@ import { Config } from './config.js';
 import { setupDrop } from './drop.js';
 import * as storage from './storage.js';
 import * as hostfs from './hostfs.js';
+import { WindowManager } from './wm.js';
+import { TurtleHost } from './turtle.js';
 
 // The files are saved in the browser's IndexedDB (see storage.js); the history
 // and the user name, which are small, in its localStorage. Both are shared by
@@ -300,6 +302,9 @@ for (const r of remembered) {
 
 // ---------------------------------------------------------------- configuration
 
+const wm = new WindowManager({ focusTerminal: () => term.focus() });
+const turtle = new TurtleHost(wm); // Python's turtle draws there (see turtle.js)
+
 const config = new Config(vfs, {
   home: HOME,
   apply(settings, theme) {
@@ -310,6 +315,7 @@ const config = new Config(vfs, {
     term.options.cursorStyle = settings.cursor_style;
     document.documentElement.style.background = theme.background;
     document.body.style.background = theme.background;
+    wm.setTheme(theme);
     fit.fit();
   },
 });
@@ -323,6 +329,8 @@ const kernel = new Kernel({
   vfs, tty,
   hooks: {
     host,
+    wm,
+    turtle,
     resetFs() {
       const fresh = imageToVfs(image);
       vfs.root = fresh.root;
@@ -405,4 +413,4 @@ document.getElementById('terminal').addEventListener('contextmenu', (e) => {
 shell.repl();
 
 // handy for debugging from the browser console
-window.webterm = { term, vfs, kernel, shell, config };
+window.webterm = { term, vfs, kernel, shell, config, wm };
