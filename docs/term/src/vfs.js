@@ -8,9 +8,10 @@
 // cannot be removed, replaced, renamed or chmod-ed, nor can a directory that
 // contains it be removed or moved. It keeps the repair commands always usable.
 //
-// A read-only "mount" (see mount()) attaches a tree from elsewhere (e.g. files
-// downloaded from the web server) at a path: nothing below it can change, and
-// it is not saved with the rest of the file system.
+// A "mount" (see mount()) attaches a tree from elsewhere at a path: files
+// downloaded from the web server (read-only: nothing below it can change), or a
+// folder of the real computer (see hostfs.js). Mounted trees are not saved with
+// the rest of the file system, and a mount point cannot be removed or moved.
 
 export class FsError extends Error {
   constructor(code, path) {
@@ -57,30 +58,43 @@ export class VFS {
   constructor(root = newDir()) {
     this.root = root;
     this.listeners = new Set();
-    this.mounts = new Map(); // path -> description, for read-only mounts
+    this.mounts = new Map(); // path -> { description, readonly }
   }
 
   /** True if `abs` is inside a read-only mount. */
   readOnly(abs) {
-    for (const m of this.mounts.keys()) if (abs === m || abs.startsWith(m + '/')) return true;
+    for (const [m, { readonly }] of this.mounts) if (readonly && (abs === m || abs.startsWith(m + '/'))) return true;
     return false;
   }
 
   /** Throw EROFS if `abs` is inside a read-only mount. */
   writable(abs) {
+    if (this.readOnly(abs)) throw new FsError('EROFS', abs);
+  }
+
+  /** Throw EBUSY if a mount point is at `abs` or below: it cannot be removed or moved. */
+  notMountPoint(abs) {
     for (const m of this.mounts.keys()) {
-      if (abs === m || abs.startsWith(m + '/')) throw new FsError('EROFS', abs);
+      if (m === abs || m.startsWith(abs === '/' ? '/' : abs + '/')) throw new FsError('EBUSY', m);
     }
   }
 
-  /** Attach the directory tree `node` at `abs`, read-only. */
-  mount(abs, node, description = '') {
+  /** Attach the directory tree `node` at `abs` (read-only unless told otherwise). */
+  mount(abs, node, description = '', { readonly = true } = {}) {
     this.mounts.delete(abs);
     if (this.lookup(abs)) this.rm(abs, { recursive: true });
     this.mkdir(dirname(abs), { parents: true });
     const { parent, name } = this.parentOf(abs);
     parent.children.set(name, node);
-    this.mounts.set(abs, description);
+    this.mounts.set(abs, { description, readonly });
+    this.changed();
+  }
+
+  /** Detach the tree mounted at `abs`: an empty directory stays, as on Linux. */
+  unmount(abs) {
+    if (!this.mounts.delete(abs)) throw new FsError('EINVAL', abs);
+    const n = this.lookup(abs);
+    if (n) this.parentOf(abs).parent.children.set(basename(abs), newDir());
     this.changed();
   }
 
@@ -212,6 +226,7 @@ export class VFS {
 
   rm(abs, { recursive = false, dirOnly = false } = {}) {
     this.writable(abs);
+    if (this.exists(abs)) this.notMountPoint(abs);
     const { parent, name } = this.parentOf(abs);
     const n = parent.children.get(name);
     if (!n) throw new FsError('ENOENT', abs);
@@ -234,6 +249,7 @@ export class VFS {
     if (dst === src) return;
     if (dst.startsWith(src + '/')) throw new FsError('EINVAL', dst);
     this.writable(src);
+    this.notMountPoint(src);
     const locked = findImmutable(node, src);
     if (locked) throw new FsError('EPERM', locked);
     const target = this.lookup(dst);

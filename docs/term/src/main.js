@@ -8,6 +8,7 @@ import { Shell } from './shell.js';
 import { Config } from './config.js';
 import { setupDrop } from './drop.js';
 import * as storage from './storage.js';
+import * as hostfs from './hostfs.js';
 
 // The files are saved in the browser's IndexedDB (see storage.js); the history
 // and the user name, which are small, in its localStorage. Both are shared by
@@ -19,6 +20,7 @@ const PREFIX = FOLDER === '/' ? 'webterm:' : `webterm:${FOLDER}:`;
 const FS_KEY = PREFIX + 'fs';
 const HISTORY_KEY = PREFIX + 'history';
 const USER_KEY = PREFIX + 'user';
+const MOUNTS_KEY = PREFIX + 'mounts';
 const DEFAULT_USER = 'student';   // the disk image has /home/student
 
 // The user name (changed with the chuser command) and the home directory.
@@ -70,7 +72,7 @@ function loadSaved() {
     // A newer version of the site: update the system files, keep the user's.
     if (saved.version !== image.version) {
       for (const e of image.entries) {
-        if (!/^\/(bin|usr|etc|dev)(\/|$)/.test(e.path)) continue;
+        if (!/^\/(bin|usr|etc|dev|mnt)(\/|$)/.test(e.path)) continue;
         if (e.type === 'dir') { if (!vfs.isDir(e.path)) vfs.mkdir(e.path, { parents: true, mode: e.mode }); }
         else vfs.writeFile(e.path, e.text ?? base64ToBytes(e.base64), { mode: e.mode, immutable: !!e.immutable, force: true });
       }
@@ -176,6 +178,126 @@ function save() {
 vfs.onChange(save);
 save();
 
+// ---------------------------------------------------------------- folders of the computer
+
+// Folders of the real computer mounted with `mount -p` (see hostfs.js). The
+// browser lets a page keep the "handle" of a folder in IndexedDB: after a
+// reload, the folder is mounted again if the permission is still granted,
+// otherwise `mount DIR` asks for it again.
+const hostMounts = new Map(); // path -> HostMount
+let remembered = [];          // [{ path, handle, readonly }], saved in IndexedDB
+try { if (useIdb) remembered = (await storage.get(MOUNTS_KEY)) ?? []; } catch { remembered = []; }
+const rememberMounts = () => { if (useIdb) storage.set(MOUNTS_KEY, remembered).catch((e) => console.warn(e)); };
+const warnHost = (text) => term.write(`\r\n\x1b[33mwarning: ${text}\x1b[0m\r\n`);
+
+function attach(hm) {
+  vfs.mount(hm.path, hm.root, hm.description, { readonly: hm.readonly });
+  hostMounts.set(hm.path, hm);
+}
+
+async function mountHandle(path, handle, readonly) {
+  const hm = new hostfs.HostMount({ vfs, path, handle, readonly, warn: warnHost });
+  hm.description = `folder "${handle.name}" of your computer`;
+  await hm.load();
+  attach(hm);
+  return hm;
+}
+
+const host = {
+  canWrite: hostfs.canWrite,
+  canCopy: hostfs.canCopy,
+  /** Remembered folders that are not mounted now. */
+  remembered: () => remembered.filter((r) => !hostMounts.has(r.path)).map((r) => ({ path: r.path, name: r.handle.name, readonly: r.readonly })),
+  isHost: (path) => hostMounts.has(path),
+  /**
+   * Mount a folder of the computer at `target` (default: /mnt/NAME).
+   * Returns { path, readonly, copy }, or null if the user cancelled.
+   */
+  /** Throw a MountError if nothing can be mounted at `path`. */
+  check(path) {
+    if (path === '/') throw new hostfs.MountError('/: cannot mount on the root directory');
+    if (vfs.mounts.has(path)) throw new hostfs.MountError(`${path}: something is already mounted there`);
+    for (const m of vfs.mounts.keys()) {
+      if (path.startsWith(m + '/') || m.startsWith(path + '/')) throw new hostfs.MountError(`${path}: inside or around ${m}, which is mounted`);
+    }
+    const n = vfs.lookup(path);
+    if (n && (n.type !== 'dir' || n.children.size)) throw new hostfs.MountError(`${path}: not an empty directory`);
+  },
+  async mount({ target = null, readonly = false, pick = true } = {}) {
+    const check = (path) => host.check(path);
+    if (target) check(target);
+    const old = !pick && target && remembered.find((r) => r.path === target);
+    if (old && hostfs.canWrite) {
+      // mounted before this reload: ask for the permission again
+      if (!await hostfs.allowed(old.handle, old.readonly, true)) throw new hostfs.MountError(`${target}: the browser did not allow access to "${old.handle.name}"`);
+      await mountHandle(target, old.handle, old.readonly);
+      return { path: target, readonly: old.readonly, copy: false };
+    }
+    if (hostfs.canWrite) {
+      const handle = await hostfs.pickFolder({ readonly, startIn: remembered[remembered.length - 1]?.handle });
+      if (!handle) return null;
+      let path = target;
+      if (!path) {
+        // /mnt/NAME, or /mnt/NAME-2... if that is taken
+        const base = '/mnt/' + (handle.name.replace(/[\s/]+/g, '-') || 'folder');
+        path = base;
+        for (let i = 2; vfs.mounts.has(path) || (vfs.lookup(path) && (vfs.lookup(path).type !== 'dir' || vfs.lookup(path).children.size)); i++) path = `${base}-${i}`;
+      }
+      check(path);
+      await mountHandle(path, handle, readonly);
+      remembered = [...remembered.filter((r) => r.path !== path), { path, handle, readonly }];
+      rememberMounts();
+      return { path, readonly, copy: false };
+    }
+    if (hostfs.canCopy) {
+      const copy = await hostfs.copyFolder();
+      if (!copy) return null;
+      const path = target ?? '/mnt/' + (copy.name.replace(/[\s/]+/g, '-') || 'folder');
+      check(path);
+      const hm = new hostfs.HostMount({ vfs, path, handle: null, readonly: true, warn: warnHost });
+      hm.root = copy.node;
+      hm.description = `copy of the folder "${copy.name}" of your computer`;
+      attach(hm);
+      return { path, readonly: true, copy: true };
+    }
+    throw new hostfs.MountError('this browser cannot open the folders of your computer');
+  },
+  /** Unmount (and forget) a folder of the computer. Returns false if `path` is not one. */
+  async unmount(path) {
+    const known = remembered.some((r) => r.path === path);
+    if (known) { remembered = remembered.filter((r) => r.path !== path); rememberMounts(); }
+    const hm = hostMounts.get(path);
+    if (!hm) return known;
+    await hm.flush(); // the last changes are written first
+    hostMounts.delete(path);
+    vfs.unmount(path);
+    return true;
+  },
+};
+
+vfs.onChange(() => { for (const hm of hostMounts.values()) hm.changed(); });
+// back to the page: read what was changed on the computer meanwhile
+const refreshHost = () => { for (const hm of hostMounts.values()) hm.refresh(); };
+window.addEventListener('focus', refreshHost);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshHost(); });
+// closing the page while a change is being written to the computer: ask first
+window.addEventListener('beforeunload', (e) => {
+  if ([...hostMounts.values()].some((hm) => hm.busy)) e.preventDefault();
+});
+
+const hostMessages = [];
+for (const r of remembered) {
+  try {
+    if (!hostfs.canWrite || !await hostfs.allowed(r.handle, r.readonly, false)) {
+      hostMessages.push(`${r.path}: type "mount ${r.path}" to open your folder "${r.handle.name}" again`);
+      continue;
+    }
+    await mountHandle(r.path, r.handle, r.readonly);
+  } catch (e) {
+    hostMessages.push(`${r.path}: could not open your folder "${r.handle?.name}" again: ${e.message || e}`);
+  }
+}
+
 // ---------------------------------------------------------------- configuration
 
 const config = new Config(vfs, {
@@ -200,11 +322,13 @@ const tty = new Tty(term);
 const kernel = new Kernel({
   vfs, tty,
   hooks: {
+    host,
     resetFs() {
       const fresh = imageToVfs(image);
       vfs.root = fresh.root;
       ensureHome(); // the user keeps their name: /home/student becomes their home again
       mountVar();
+      for (const hm of hostMounts.values()) attach(hm); // the folders of the computer stay
       vfs.changed();
       shell.cwd = HOME; shell.env.PWD = HOME;
     },
@@ -232,7 +356,9 @@ const kernel = new Kernel({
       vfs.listeners.clear(); // do not save the current files again before the reload
       dirty = false;
       await saving;          // a write in progress must not come back after the removal
+      await Promise.all([...hostMounts.values()].map((hm) => hm.flush())); // and the folders of the computer
       if (useIdb) await storage.remove(FS_KEY).catch(() => {});
+      if (useIdb) await storage.remove(MOUNTS_KEY).catch(() => {});
       localStorage.removeItem(FS_KEY);
       localStorage.removeItem(HISTORY_KEY);
       localStorage.removeItem(USER_KEY);
@@ -262,6 +388,7 @@ const shell = new Shell(kernel, {
 
 if (vfs.isFile('/etc/motd')) term.write(vfs.readText('/etc/motd'));
 for (const e of varMount?.errors ?? []) term.write(`\x1b[33mwarning: could not load ${e}\x1b[0m\r\n`);
+for (const m of hostMessages) term.write(`\x1b[2m${m}\x1b[0m\r\n`);
 document.getElementById('terminal').addEventListener('click', () => term.focus());
 // Files dropped on the terminal are copied into the current directory.
 setupDrop({

@@ -106,7 +106,7 @@ const ready = (async () => {
     },
   });
   py.runPython(RUNNER);
-  makeReadOnly(py.FS, '/var');
+  makeReadOnly(py.FS);
   return py;
 })();
 
@@ -118,14 +118,16 @@ ready.then(
 // ---- read-only /var
 // Emscripten's file system has no read-only mode, but it asks
 // FS.nodePermissions() before every change (create, write, delete, rename...).
-// Answering EROFS for anything below /var makes Python raise
-// OSError: Read-only file system, as it would on Linux.
+// Answering EROFS for anything below /var (and the other read-only mounts)
+// makes Python raise OSError: Read-only file system, as it would on Linux.
 
-let readOnly = true; // lifted while we copy the files in
-const EROFS = 69;    // Emscripten's number for EROFS
+let readOnly = true;          // lifted while we copy the files in
+let readOnlyRoots = ['/var']; // sent with each run
+let previousRoots = [];
+const EROFS = 69;             // Emscripten's number for EROFS
 
-function makeReadOnly(FS, root) {
-  const inside = (p) => p === root || p.startsWith(root + '/');
+function makeReadOnly(FS) {
+  const inside = (p) => readOnlyRoots.some((root) => p === root || p.startsWith(root + '/'));
   const nodeInside = (node) => { try { return inside(FS.getPath(node)); } catch { return false; } };
   const deny = () => { throw new FS.ErrnoError(EROFS); };
   const permissions = FS.nodePermissions;
@@ -190,7 +192,11 @@ onmessage = async (e) => {
   readOnly = false;
   try {
     FS.chdir('/'); // a directory in use cannot be removed
-    for (const root of ['/home', '/tmp', '/var']) { clearDir(FS, root); FS.mkdirTree(root); }
+    if (m.readOnly) readOnlyRoots = m.readOnly;
+    // what the previous run had (e.g. a folder unmounted since) goes away too
+    for (const root of new Set([...(m.roots ?? ['/home', '/tmp', '/var']), ...previousRoots])) { clearDir(FS, root); }
+    previousRoots = m.roots ?? [];
+    for (const root of previousRoots) FS.mkdirTree(root);
     for (const d of m.dirs) FS.mkdirTree(d);
     for (const [p, bytes] of m.files) {
       FS.mkdirTree(p.slice(0, p.lastIndexOf('/')) || '/');
@@ -220,7 +226,7 @@ onmessage = async (e) => {
   // (Never after a failed copy: missing files would be taken as deleted.)
   const files = [], dirs = [];
   try {
-    if (synced) for (const root of ['/home', '/tmp']) collect(FS, root, files, dirs);
+    if (synced) for (const root of m.back ?? ['/home', '/tmp']) collect(FS, root, files, dirs);
   } catch (err) {
     synced = false;
   }

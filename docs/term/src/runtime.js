@@ -262,11 +262,21 @@ function killPython() {
   py = null;
 }
 
-/** Copy the user's files (/home and /tmp) so Python can open() them. */
+/** The directories Python gets a copy of, and those whose changes come back. */
+function pythonRoots(vfs) {
+  const mounts = [...vfs.mounts.keys()];
+  return {
+    roots: ['/home', '/tmp', ...mounts],
+    back: ['/home', '/tmp', ...mounts.filter((m) => !vfs.readOnly(m))],
+    readOnly: mounts.filter((m) => vfs.readOnly(m)),
+  };
+}
+
+/** Copy the user's files (/home, /tmp and the mounts) so Python can open() them. */
 function snapshot(vfs, extra) {
   const files = new Map();
   const dirs = new Set();
-  for (const root of ['/home', '/tmp', '/var', ...extra]) {
+  for (const root of [...pythonRoots(vfs).roots, ...extra]) {
     vfs.walk(root, (p, n) => {
       if (n.type === 'dir') dirs.add(p);
       else files.set(p, toBytes(n.data));
@@ -279,8 +289,9 @@ const sameBytes = (a, b) => a.length === b.length && a.every((v, i) => v === b[i
 
 /** Apply the changes Python made to its copy of the files. */
 function applyChanges(vfs, before, after) {
-  // only /home and /tmp come back (Python may not change /var or other places)
-  const mine = (p) => /^\/(home|tmp)(\/|$)/.test(p);
+  // only /home, /tmp and the writable mounts come back (Python may not change /var or other places)
+  const { back } = pythonRoots(vfs);
+  const mine = (p) => back.some((r) => p === r || p.startsWith(r + '/'));
   before = { files: new Map([...before.files].filter(([p]) => mine(p))), dirs: new Set([...before.dirs].filter(mine)) };
   for (const d of after.dirs) if (!vfs.exists(d)) vfs.mkdir(d, { parents: true });
   for (const [p, bytes] of after.files) {
@@ -294,7 +305,7 @@ function applyChanges(vfs, before, after) {
     if (!after.files.has(p) && vfs.isFile(p)) vfs.rm(p);
   }
   for (const d of [...before.dirs].sort((a, b) => b.length - a.length)) {
-    if (!after.dirs.has(d) && d !== '/home' && d !== '/tmp' && vfs.isDir(d)) vfs.rm(d, { recursive: true });
+    if (!after.dirs.has(d) && !back.includes(d) && vfs.isDir(d)) vfs.rm(d, { recursive: true });
   }
 }
 
@@ -383,7 +394,7 @@ export async function runPython(proc, args, vfs) {
 
     p.worker.postMessage({
       type: 'run', mode, target, argv, cwd: proc.cwd, env: { ...proc.env },
-      files: [...before.files], dirs: [...before.dirs],
+      files: [...before.files], dirs: [...before.dirs], ...pythonRoots(vfs),
     });
   });
 }

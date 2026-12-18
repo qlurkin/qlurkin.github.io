@@ -51,7 +51,7 @@ can `open()` them, but any change gives `Read-only file system`.
 | | |
 |---|---|
 | Navigation | `pwd cd ls tree find` |
-| Files | `cat less head tail xxd img touch mkdir rmdir cp mv rm chmod download basename dirname` |
+| Files | `cat less head tail xxd img touch mkdir rmdir cp mv rm chmod download mount umount basename dirname` |
 | Text | `wc grep sort uniq cut tr tee seq diff printf` |
 | Environment | `env export unset read which` (`PATH`, `HOME`, `PWD`, `OLDPWD`…) |
 | Programs | `python`, `nano`, `sh`, `cc` (C compiler), `wat2wasm` / `wasm2wat`, `hello` and `upper` (WebAssembly) |
@@ -60,6 +60,16 @@ can `open()` them, but any change gives `Read-only file system`.
 Files move between the real computer and the simulated one: `download FILE` (a folder
 becomes a `.zip`), and drag and drop onto the terminal copies files and folders into the
 current directory. Existing files are never overwritten, and the size limit is 20 MB per file.
+
+`mount -p` mounts a **folder of the real computer** in `/mnt` (the browser asks which one):
+every change made in the terminal is written to it at once, and changes made with other
+programs appear when the page gets the focus back. `mount` prints a warning, because a
+file removed there with `rm` is deleted for good, without going to the trash; `mount -r -p`
+mounts it read-only. The browser remembers the folder: after a reload it is mounted again,
+or `mount /mnt/NAME` asks for the permission again. `umount` detaches it.
+This needs Chrome or Edge (File System Access API); Firefox and Safari only give a
+read-only copy. The whole folder is read into memory: at most 5000 files and 200 MB
+(`src/hostfs.js`).
 
 The shell supports quoting, `$VAR`, `"$@"`, `$(command)`, `$((arithmetic))`, `~`,
 globbing (`*.py`), pipes `|`, redirections `> >> < 2> 2>&1 >&2` (and `/dev/null`),
@@ -110,6 +120,7 @@ format = '{bold}{green}\u@\h{reset}:{bold}{blue}\w{reset}\$ '
 ```
 
 * `src/vfs.js`: in-memory file tree (dirs, text and binary files, permission bits), saved as JSON.
+  Mounts (`/var`, folders of the computer) are attached to it and are not saved.
 * `rootfs/`: the initial disk content. `tools/build.mjs` packs it into `rootfs.json`
   and compiles `rootfs/usr/src/*.wat` into `/bin/*`. Files in `/bin` or starting
   with `#!` are made executable. When the image changes, `/bin`, `/usr` and `/etc` are

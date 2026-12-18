@@ -303,7 +303,9 @@ export class Kernel {
         resetFs: () => kernel.hooks.resetFs?.(),
         factoryReset: () => kernel.hooks.factoryReset?.(),
         renameUser: (name) => kernel.hooks.renameUser?.(name),
-        mounts: () => [...vfs.mounts].map(([path, description]) => ({ path, description, readonly: true })),
+        mounts: () => [...vfs.mounts].map(([path, m]) => ({ path, ...m })),
+        /** Folders of the real computer (see hostfs.js): mount, unmount, the remembered ones. */
+        host: kernel.hooks.host,
         /** Let the browser save `data` (string or bytes) as a file called `name` on the real computer. */
         download: (name, data) => {
           const blob = new Blob([typeof data === 'string' ? new TextEncoder().encode(data) : data], { type: 'application/octet-stream' });
