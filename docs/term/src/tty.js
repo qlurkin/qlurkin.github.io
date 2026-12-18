@@ -44,12 +44,13 @@ export class Tty {
     this.handler = null;     // current key consumer
     this.pending = '';       // type-ahead typed while a program was busy
     this.onInterrupt = null; // set by the kernel while a program is running
+    this.onWrite = null;     // sees everything written (WebTerm's "output" event)
     term.onData((d) => this.input(d));
   }
 
   get cols() { return this.term.cols; }
   get rows() { return this.term.rows; }
-  write(s) { this.term.write(s); }
+  write(s) { this.term.write(s); this.onWrite?.(s); }
 
   /** Resolves once everything written so far has been displayed. */
   flush() { return new Promise((r) => this.term.write('', r)); }

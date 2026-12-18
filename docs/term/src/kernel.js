@@ -141,11 +141,17 @@ export class Kernel {
     const proc = new Process(this, { argv, ...opts });
     const name = argv[0];
     const path = this.which(name, proc.env, proc.cwd);
-    if (!path) {
-      proc.stderr.write(`${name}: command not found\n`);
-      return 127;
+    const cwd = proc.cwd;
+    let status = 127;
+    try {
+      if (!path) proc.stderr.write(`${name}: command not found\n`);
+      else status = await this.execve(proc, path, argv, 0);
+      return status;
+    } finally {
+      // every program started (by the shell, a script, or another program)
+      try { this.hooks.onExec?.({ argv: [...argv], path, cwd, status, hidden: !!opts.shell?.hidden }); }
+      catch (e) { console.error(e); }
     }
-    return this.execve(proc, path, argv, 0);
   }
 
   async execve(proc, path, argv, depth) {

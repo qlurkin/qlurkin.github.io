@@ -5,10 +5,11 @@ import { bytesToData, joinPath } from './vfs.js';
 
 const MAX_FILE = 20 * 1024 * 1024; // the whole file system is in memory and saved after each change
 
-export function setupDrop({ element, vfs, cwd, prettyPath }) {
+/** Returns a function that removes the overlay. */
+export function setupDrop({ element, vfs, cwd, prettyPath, onCopied = () => {} }) {
   const overlay = document.createElement('div');
   overlay.className = 'drop-overlay';
-  document.body.appendChild(overlay);
+  element.appendChild(overlay);
 
   let depth = 0; // dragenter/dragleave fire for every child element
   const hasFiles = (e) => [...(e.dataTransfer?.types ?? [])].includes('Files');
@@ -39,7 +40,9 @@ export function setupDrop({ element, vfs, cwd, prettyPath }) {
       .map((i) => i.webkitGetAsEntry?.() ?? i.getAsFile());
     const report = await copyAll(items, vfs, cwd());
     toast(summary(report, prettyPath(cwd())), report.errors.length > 0);
+    onCopied(report);
   });
+  return () => overlay.remove();
 }
 
 async function copyAll(items, vfs, dir) {

@@ -12,7 +12,7 @@ import { parseToml } from './toml.js';
 export const DEFAULTS = {
   colorscheme: 'catppuccin-mocha',
   font_size: 15,
-  font_family: '"JetBrains Mono", "Fira Code", Menlo, Consolas, "DejaVu Sans Mono", monospace',
+  font_family: "ui-monospace, 'Cascadia Code', 'Source Code Pro', Menlo, Consolas, 'DejaVu Sans Mono', monospace",
   cursor_blink: true,
   cursor_style: 'block',
   prompt: '{bold}{green}\\u@\\h{reset}:{bold}{blue}\\w{reset}\\$ ',

@@ -1,7 +1,7 @@
 // Runs CPython (compiled to WebAssembly by the Pyodide project) in a Web Worker.
-import { loadPyodide } from 'https://cdn.jsdelivr.net/pyodide/v314.0.8/full/pyodide.mjs';
-
-const INDEX_URL = 'https://cdn.jsdelivr.net/pyodide/v314.0.8/full/';
+// To update Python, change this version (see "Updating Python" in the README).
+const PYODIDE_VERSION = '314.0.8';
+const INDEX_URL = `https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/`;
 const EMPTY = 0, DATA = 1, INTERRUPT = 3; // (2 = end of file)
 
 let ctrl, data, interruptBuf;
@@ -26,6 +26,19 @@ def _webterm_terminal_size(fd=1):
     import webterm, json
     return os.terminal_size(json.loads(webterm.terminal_size()))
 os.get_terminal_size = _webterm_terminal_size
+
+import time as _time
+_webterm_sleep = _time.sleep
+def _webterm_sliced_sleep(secs):
+    # A long time.sleep() would not notice Ctrl+C: sleep in short slices,
+    # Python checks for Ctrl+C between them (KeyboardInterrupt).
+    if secs < 0:
+        raise ValueError('sleep length must be non-negative')
+    end = _time.monotonic() + secs
+    while (left := end - _time.monotonic()) > 0:
+        _webterm_sleep(min(left, 0.05))
+_webterm_sliced_sleep.__doc__ = _webterm_sleep.__doc__
+_time.sleep = _webterm_sliced_sleep
 
 # libraries of the simulated computer (pure Python modules, like stge)
 sys.path.append('/usr/lib/python3')
@@ -94,7 +107,7 @@ def _webterm_guard(fn):
             return 130 if isinstance(e, KeyboardInterrupt) else 1
         if isinstance(e, KeyboardInterrupt):
             # Ctrl+C: only the lines of the program, not those of Python's modules it was in
-            frames = [f for f in traceback.extract_tb(tb) if not f.filename.startswith('/lib/')]
+            frames = [f for f in traceback.extract_tb(tb) if not f.filename.startswith('/lib/') and f.filename != '<exec>']
             if frames:
                 print('Traceback (most recent call last):', file=sys.stderr)
                 print(''.join(traceback.format_list(frames)), end='', file=sys.stderr)
@@ -230,6 +243,7 @@ def _webterm_end():
 `;
 
 const ready = (async () => {
+  const { loadPyodide } = await import(`${INDEX_URL}pyodide.mjs`);
   const py = await loadPyodide({ indexURL: INDEX_URL });
   const writer = (type) => {
     const dec = new TextDecoder();

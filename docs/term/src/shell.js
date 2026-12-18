@@ -25,7 +25,9 @@ const OPERATORS = ['2>&1', '1>&2', '>&2', '2>>', '&>', '2>', '&&', '||', '>>', '
 const REDIRECTS = new Set(['>', '>>', '<', '2>', '2>>', '2>&1', '1>&2', '>&2', '&>']);
 
 export class Shell {
-  constructor(kernel, { env, cwd, stdin, stdout, stderr, history = [], onHistory = null, interactive = false, prompt = null, messages = null }) {
+  constructor(kernel, { env, cwd, stdin, stdout, stderr, history = [], onHistory = null, interactive = false, prompt = null, messages = null, onCommand = null, hidden = false }) {
+    this.onCommand = onCommand; // called after each command line typed by the user
+    this.hidden = hidden;       // run by the embedding page (WebTerm.exec), not by the user
     this.promptFn = prompt;     // builds the prompt (from the user's configuration)
     this.messagesFn = messages; // messages to show before the prompt (configuration errors)
     this.kernel = kernel;
@@ -47,6 +49,7 @@ export class Shell {
     return new Shell(this.kernel, {
       env: { ...proc.env }, cwd: proc.cwd,
       stdin: proc.stdin, stdout: proc.rawStdout, stderr: proc.stderr,
+      hidden: !!proc.shell?.hidden,
     });
   }
 
@@ -95,15 +98,21 @@ export class Shell {
         }
       }
       this.remember(text);
+      const cwd = this.cwd;
       if (program) {
+        this.running = true;
         try {
           await this.runList(program);
         } catch (e) {
           if (!(e instanceof ControlFlow)) throw e;
           if (e.kind === 'exit') this.stderr.write('exit: this is the main shell: there is nothing to exit to\n');
           this.status = e.kind === 'interrupt' ? 130 : e.n;
+        } finally {
+          this.running = false;
         }
       }
+      try { this.onCommand?.({ line: text, status: this.status, cwd, newCwd: this.cwd }); }
+      catch (e) { console.error(e); }
     }
   }
 
@@ -200,7 +209,7 @@ export class Shell {
   /** A copy of this shell (variables, directory) with other streams. */
   child(stdin, stdout) {
     const sub = new Shell(this.kernel, {
-      env: { ...this.env }, cwd: this.cwd, stdin, stdout, stderr: this.stderr,
+      env: { ...this.env }, cwd: this.cwd, stdin, stdout, stderr: this.stderr, hidden: this.hidden,
     });
     sub.positional = this.positional;
     sub.status = this.status;

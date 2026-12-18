@@ -239,10 +239,12 @@ export async function runWasm(proc, bytes, argv, vfs) {
 let py = null;
 
 function pythonWorker(vfs) {
+  if (py && py.vfs !== vfs) killPython(); // another terminal (an embedded one was re-created)
   if (py) return py;
   const worker = new Worker(new URL('./workers/python-worker.js', import.meta.url), { type: 'module' });
   py = {
     worker,
+    vfs,
     stdin: new StdinChannel(),
     interrupt: new Uint8Array(new SharedArrayBuffer(1)),
     calls: new CallChannel(), // Python's file system calls (see WEBTERM_FS in the worker)
@@ -279,6 +281,11 @@ function pythonWorker(vfs) {
   return py;
 }
 
+/** Stop the Python worker of this file system (when an embedded terminal is removed). */
+export function stopPython(vfs) {
+  if (py && (!vfs || py.vfs === vfs)) killPython();
+}
+
 function killPython() {
   if (!py) return;
   py.worker.terminate();
@@ -291,7 +298,16 @@ function pythonRoots(vfs) {
     .map(([name]) => '/' + name);
 }
 
-export async function runPython(proc, args, vfs, size = { cols: 80, rows: 24, wm: null }) {
+// There is one Python worker: programs run one after the other. (A page that
+// embeds WebTerm can start one with WebTerm.exec while the student runs another.)
+let pyQueue = Promise.resolve();
+export function runPython(proc, ...rest) {
+  const run = pyQueue.then(() => (proc.interrupted ? 130 : runPythonNow(proc, ...rest)));
+  pyQueue = run.catch(() => {});
+  return run;
+}
+
+async function runPythonNow(proc, args, vfs, size = { cols: 80, rows: 24, wm: null }) {
   if (needIsolation(proc, 'python')) return 126;
 
   // Work out what to run from the command line.
@@ -320,7 +336,7 @@ export async function runPython(proc, args, vfs, size = { cols: 80, rows: 24, wm
   }
 
   const p = pythonWorker(vfs);
-  if (!p.ready && !p.failed) proc.stderr.write('\x1b[2mLoading Python (WebAssembly)…\x1b[0m');
+  if (!p.ready && !p.failed && proc.stderr.isTTY) proc.stderr.write('\x1b[2mLoading Python (WebAssembly)…\x1b[0m');
 
   p.stdin.reset();
   p.interrupt[0] = 0;
@@ -355,7 +371,7 @@ export async function runPython(proc, args, vfs, size = { cols: 80, rows: 24, wm
       return () => proc.interruptHandlers.delete(h);
     })();
 
-    let loading = !p.ready;
+    let loading = !p.ready && proc.stderr.isTTY;
     p.onmessage = (m) => {
       if (m.type === 'ready' && loading) { loading = false; proc.stderr.write('\r\x1b[K'); }
       else if (m.type === 'failed') {

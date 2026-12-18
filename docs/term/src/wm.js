@@ -8,18 +8,21 @@
 
 export class WindowManager {
   /** focusTerminal(): give the keyboard back to the terminal. */
-  constructor({ focusTerminal = () => {} } = {}) {
+  constructor({ focusTerminal = () => {}, parent = document.body } = {}) {
     this.focusTerminal = focusTerminal;
     this.windows = new Set();
     this.top = 20; // z-index of the window in front
     this.layer = document.createElement('div');
     this.layer.className = 'wm-layer';
-    document.body.appendChild(this.layer);
+    parent.appendChild(this.layer);
   }
+
+  /** Remove the windows (the terminal is going away). */
+  dispose() { this.closeAll(); this.layer.remove(); }
 
   /** Follow the terminal's color scheme. */
   setTheme(theme) {
-    const s = document.documentElement.style;
+    const s = this.layer.style; // the windows inherit these variables
     s.setProperty('--wm-bg', theme.background ?? '#1e1e2e');
     s.setProperty('--wm-fg', theme.foreground ?? '#cdd6f4');
     s.setProperty('--wm-accent', theme.blue ?? theme.brightBlue ?? '#89b4fa');
