@@ -3,8 +3,11 @@
 export interface WebTermOptions {
   /** URL of the WebTerm folder (with rootfs.json). Default: the folder above src/. */
   base?: string | URL;
-  /** Where files, history and user name are saved in the browser; null: not saved. */
+  /** The computer: where its files, history and user name are saved; null: not saved.
+   *  Terminals with the same key (this page, other tabs) are the same computer. */
   storageKey?: string | null;
+  /** Join the computer of another terminal (even one with storageKey: null). */
+  sameComputerAs?: WebTerm;
   /** User name of a new computer (default "student"). */
   user?: string;
   /** Files written at start ({ "~/ex1.py": "..." }); existing ones are kept unless overwrite. */

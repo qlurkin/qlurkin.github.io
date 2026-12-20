@@ -337,7 +337,7 @@ export class Kernel {
       },
 
       runtime: {
-        python: (args) => runPython(proc, args, vfs, { cols: tty.cols, rows: tty.rows, wm: kernel.hooks.wm, turtle: kernel.hooks.turtle, tty }),
+        python: (args) => runPython(proc, args, vfs, { cols: tty.cols, rows: tty.rows, wm: kernel.hooks.wm, turtle: kernel.hooks.turtle, tty, owner: kernel }),
       },
 
       /** Split options from operands: getopt(['-la', 'x'], 'al') -> { opts: {l,a}, args: ['x'] } */

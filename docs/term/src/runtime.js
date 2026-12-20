@@ -236,10 +236,13 @@ export async function runWasm(proc, bytes, argv, vfs) {
 // ---------------------------------------------------------------- Python
 
 // The Python worker is started once and kept: loading Pyodide takes a few seconds.
-let py = null;
+// One worker per terminal ("owner"): two terminals of the same computer run
+// Python at the same time, on the same files, like two processes.
+const workers = new Map(); // owner -> worker state
 
-function pythonWorker(vfs) {
-  if (py && py.vfs !== vfs) killPython(); // another terminal (an embedded one was re-created)
+function pythonWorker(vfs, owner) {
+  let py = workers.get(owner);
+  if (py && py.vfs !== vfs) { killPython(owner); py = null; }
   if (py) return py;
   const worker = new Worker(new URL('./workers/python-worker.js', import.meta.url), { type: 'module' });
   py = {
@@ -252,6 +255,7 @@ function pythonWorker(vfs) {
     failed: null,
     onmessage: null,
   };
+  workers.set(owner, py);
   const me = py;
   const fs = new FsServer(vfs);
   worker.onmessage = (e) => {
@@ -281,15 +285,16 @@ function pythonWorker(vfs) {
   return py;
 }
 
-/** Stop the Python worker of this file system (when an embedded terminal is removed). */
-export function stopPython(vfs) {
-  if (py && (!vfs || py.vfs === vfs)) killPython();
+/** Stop the Python worker of a terminal (when it is removed). */
+export function stopPython(owner) {
+  killPython(owner);
 }
 
-function killPython() {
+function killPython(owner) {
+  const py = workers.get(owner);
   if (!py) return;
   py.worker.terminate();
-  py = null;
+  workers.delete(owner);
 }
 
 /** The directories of the file system Python sees (its own /dev and /lib stay). */
@@ -298,16 +303,18 @@ function pythonRoots(vfs) {
     .map(([name]) => '/' + name);
 }
 
-// There is one Python worker: programs run one after the other. (A page that
-// embeds WebTerm can start one with WebTerm.exec while the student runs another.)
-let pyQueue = Promise.resolve();
-export function runPython(proc, ...rest) {
-  const run = pyQueue.then(() => (proc.interrupted ? 130 : runPythonNow(proc, ...rest)));
-  pyQueue = run.catch(() => {});
+// A terminal's worker runs one program at a time: the others wait for their
+// turn. (A page that embeds WebTerm can start one with WebTerm.exec while the
+// student runs another in the same terminal.)
+const queues = new Map(); // owner -> promise of the last program
+export function runPython(proc, args, vfs, size = {}) {
+  const owner = size.owner ?? 'default';
+  const run = (queues.get(owner) ?? Promise.resolve()).then(() => (proc.interrupted ? 130 : runPythonNow(proc, args, vfs, size, owner)));
+  queues.set(owner, run.catch(() => {}));
   return run;
 }
 
-async function runPythonNow(proc, args, vfs, size = { cols: 80, rows: 24, wm: null }) {
+async function runPythonNow(proc, args, vfs, size, owner) {
   if (needIsolation(proc, 'python')) return 126;
 
   // Work out what to run from the command line.
@@ -335,7 +342,7 @@ async function runPythonNow(proc, args, vfs, size = { cols: 80, rows: 24, wm: nu
     mode = 'file'; target = normalize(args[0], proc.cwd); argv = args;
   }
 
-  const p = pythonWorker(vfs);
+  const p = pythonWorker(vfs, owner);
   if (!p.ready && !p.failed && proc.stderr.isTTY) proc.stderr.write('\x1b[2mLoading Python (WebAssembly)…\x1b[0m');
 
   p.stdin.reset();
@@ -362,7 +369,7 @@ async function runPythonNow(proc, args, vfs, size = { cols: 80, rows: 24, wm: nu
         // ...and if it does not react, stop the worker.
         clearTimeout(watchdog);
         watchdog = setTimeout(() => {
-          killPython();
+          killPython(owner);
           proc.stderr.write('\n[python did not respond to Ctrl+C and was stopped]\n');
           done(130);
         }, 3000);
@@ -376,7 +383,7 @@ async function runPythonNow(proc, args, vfs, size = { cols: 80, rows: 24, wm: nu
       if (m.type === 'ready' && loading) { loading = false; proc.stderr.write('\r\x1b[K'); }
       else if (m.type === 'failed') {
         proc.stderr.write(`\npython: could not load Pyodide: ${m.error}\n`);
-        killPython();
+        killPython(owner);
         done(1);
       }
       else if (m.type === 'out') proc.stdout.write(m.data);

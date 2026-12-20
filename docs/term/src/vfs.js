@@ -59,6 +59,71 @@ export class VFS {
     this.root = root;
     this.listeners = new Set();
     this.mounts = new Map(); // path -> { description, readonly }
+    // onEdit(path, deep) is told about each change made through the methods
+    // below (not inside mounts): WebTerm sends them to its other tabs.
+    // deep: a whole directory tree changed, not only the directory itself.
+    this.onEdit = null;
+    this.quiet = 0; // > 0: changes are not reported (mounting, applying edits)
+  }
+
+  /** True if `abs` is a mount point or inside one. */
+  inMount(abs) {
+    for (const m of this.mounts.keys()) if (abs === m || abs.startsWith(m + '/')) return true;
+    return false;
+  }
+
+  edited(abs, deep = false) {
+    if (this.onEdit && !this.quiet && !this.inMount(abs)) this.onEdit(abs, deep);
+  }
+
+  /**
+   * The current state of `abs`, to send to another copy of this file system:
+   * { path, del } if it does not exist, { path, node } (a serialized tree) or,
+   * for a directory whose content did not change, { path, dir, mode, mtime }.
+   */
+  snapshot(abs, deep) {
+    const n = this.lookup(abs);
+    if (!n) return { path: abs, del: true };
+    if (n.type === 'dir' && !deep) return { path: abs, dir: true, mode: n.mode, mtime: n.mtime };
+    return { path: abs, node: serialize(n, abs, this.mounts, true) };
+  }
+
+  /** Apply snapshots made by another copy (see snapshot()): it is the authority. */
+  applyEdits(edits) {
+    this.quiet++;
+    try {
+      for (const e of edits) {
+        if (e.path === '/' || this.inMount(e.path)) continue;
+        const parentPath = dirname(e.path);
+        let parent = this.lookup(parentPath);
+        if (e.del) {
+          if (parent?.type === 'dir' && parent.children.delete(basename(e.path))) parent.mtime = now();
+          continue;
+        }
+        if (!parent || parent.type !== 'dir') {
+          // the parent directories are created (a file in the way is replaced)
+          let cur = this.root;
+          for (const part of parentPath.split('/').filter(Boolean)) {
+            let next = cur.children.get(part);
+            if (!next || next.type !== 'dir') { next = newDir(); cur.children.set(part, next); }
+            cur = next;
+          }
+          parent = cur;
+        }
+        const name = basename(e.path);
+        if (e.node) {
+          parent.children.set(name, deserialize(e.node));
+        } else if (e.dir) {
+          let d = parent.children.get(name);
+          if (!d || d.type !== 'dir') { d = newDir(e.mode); parent.children.set(name, d); }
+          d.mode = e.mode;
+          d.mtime = e.mtime;
+        }
+      }
+    } finally {
+      this.quiet--;
+    }
+    this.changed();
   }
 
   /** True if `abs` is inside a read-only mount. */
@@ -82,8 +147,13 @@ export class VFS {
   /** Attach the directory tree `node` at `abs` (read-only unless told otherwise). */
   mount(abs, node, description = '', { readonly = true } = {}) {
     this.mounts.delete(abs);
-    if (this.lookup(abs)) this.rm(abs, { recursive: true });
-    this.mkdir(dirname(abs), { parents: true });
+    this.quiet++; // the directory under it only exists in this tab
+    try {
+      if (this.lookup(abs)) this.rm(abs, { recursive: true });
+      this.mkdir(dirname(abs), { parents: true });
+    } finally {
+      this.quiet--;
+    }
     const { parent, name } = this.parentOf(abs);
     parent.children.set(name, node);
     this.mounts.set(abs, { description, readonly });
@@ -195,13 +265,14 @@ export class VFS {
     }
     if (immutable !== undefined) n.immutable = immutable;
     n.mtime = now();
+    this.edited(abs);
     this.changed();
   }
 
   touch(abs) {
     this.writable(abs);
     const n = this.lookup(abs);
-    if (n) { n.mtime = now(); this.changed(); }
+    if (n) { n.mtime = now(); this.edited(abs); this.changed(); }
     else this.writeFile(abs, '');
   }
 
@@ -221,6 +292,7 @@ export class VFS {
     this.writable(abs);
     parent.children.set(name, newDir(mode));
     parent.mtime = now();
+    this.edited(abs);
     this.changed();
   }
 
@@ -237,10 +309,11 @@ export class VFS {
     if (n.type === 'dir') {
       // remove what can be removed; protected files (and their directories) stay
       const blocked = removeContents(n, abs);
-      if (blocked) { this.changed(); throw new FsError('EPERM', blocked); }
+      if (blocked) { this.edited(abs, true); this.changed(); throw new FsError('EPERM', blocked); }
     }
     parent.children.delete(name);
     parent.mtime = now();
+    this.edited(abs);
     this.changed();
   }
 
@@ -263,6 +336,8 @@ export class VFS {
     sp.children.delete(sn);
     dp.children.set(dn, node);
     sp.mtime = dp.mtime = now();
+    this.edited(src);
+    this.edited(dst, true);
     this.changed();
   }
 
@@ -280,6 +355,7 @@ export class VFS {
     if (locked) throw new FsError('EPERM', locked);
     parent.children.set(name, cloneNode(node, false)); // a copy is not protected
     parent.mtime = now();
+    this.edited(dst, true);
     this.changed();
   }
 
@@ -288,6 +364,7 @@ export class VFS {
     const n = this.get(abs);
     if (n.immutable) throw new FsError('EPERM', abs);
     n.mode = mode & 0o777;
+    this.edited(abs);
     this.changed();
   }
 
@@ -297,6 +374,7 @@ export class VFS {
     this.mkdir(dirname(abs), { parents: true });
     const { parent, name } = this.parentOf(abs);
     parent.children.set(name, cloneNode(node));
+    this.edited(abs, true);
     this.changed();
   }
 
