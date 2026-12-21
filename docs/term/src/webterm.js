@@ -46,7 +46,7 @@ function addStyle(href) {
  *
  * Options of the computer (used by the first terminal of a computer, the
  * other terminals join it as it is):
- *  - storageKey: name under which the files, history and user name are saved
+ *  - storageKey: name under which the files (user name and history included) are saved
  *    in the browser. Terminals with the same key (in this page or in other
  *    tabs) are the same computer. null: nothing is saved (a fresh computer).
  *    Default: one per page folder (what the standalone page has always used).
@@ -57,7 +57,7 @@ function addStyle(href) {
  *  - user: user name for a new computer (default "student").
  *  - var: false to not mount the server's var/ folder at /var.
  *  - standalone: the terminal is the whole page (page background follows the
- *    color scheme, factory-reset reloads the page, window.webterm is set).
+ *    color scheme, restore factory reloads the page, window.webterm is set).
  * Options of this terminal:
  *  - files: { path: text or Uint8Array } written at start (paths can start with ~).
  *    Existing files are kept, unless overwrite: true.
@@ -188,7 +188,7 @@ export async function createWebTerm(element, options = {}) {
       wm,
       turtle,
       onExec: (e) => emit('exec', e),
-      resetFs: () => machine.resetFs({ by: kernel }),
+      restore: (what, { dryRun }) => (dryRun ? { plan: machine.restorePlan(what), errors: [] } : machine.restore(what)),
       renameUser: (name) => machine.setUser(name),
       factoryReset: () => machine.factoryReset(),
     },
@@ -201,8 +201,9 @@ export async function createWebTerm(element, options = {}) {
     stdin: new TtyInput(tty),
     stdout: new TtyOutput(tty),
     stderr: new TtyOutput(tty),
-    history: machine.loadHistory(),
-    onHistory: (h) => machine.appendHistory(h),
+    history: [],      // read from ~/.bash_history after ~/.bashrc (see startup)
+    onHistory: (h) => machine.appendHistory(h[h.length - 1], machine.historyFile(shell.env)),
+    beforePrompt: () => startup(),
     interactive: true,
     prompt: () => config.prompt({ env: shell.env, cwd: shell.cwd, status: shell.status }),
     messages: () => { config.load(); return config.takeMessages(); }, // re-read the configuration if it changed
@@ -213,30 +214,49 @@ export async function createWebTerm(element, options = {}) {
   });
   freshShellState();
 
+  // Before the first prompt (and after a factory reset), like bash: run
+  // ~/.bashrc in the shell, then read the history file.
+  let started = false;
+  async function startup() {
+    if (started) return;
+    started = true;
+    const rc = `${machine.home}/.bashrc`;
+    if (vfs.isFile(rc)) {
+      try { await shell.source(vfs.readText(rc), [], rc); } catch (e) { console.error(e); }
+    }
+    shell.history.splice(0, Infinity, ...machine.loadHistory(machine.historyFile(shell.env)));
+  }
+
   // what happens to the whole computer (from this terminal, another one, or another tab)
   function onMachine(e) {
     if (e.type === 'warn') {
       term.write(`\r\n\x1b[33mwarning: ${e.text}\x1b[0m\r\n`);
     } else if (e.type === 'user') {
-      // variables and directories inside the old home move to the new one
+      // chuser moved the home: the variables and directories inside it follow
       const { oldHome, newHome } = e;
-      const move = (p) => (p === oldHome || p?.startsWith(oldHome + '/') ? newHome + p.slice(oldHome.length) : p);
+      const move = (p) => (e.moved && (p === oldHome || p?.startsWith(oldHome + '/')) ? newHome + p.slice(oldHome.length) : p);
       shell.env.USER = e.name;
       shell.env.HOME = newHome;
       shell.cwd = move(shell.cwd);
+      if (!vfs.isDir(shell.cwd)) shell.cwd = newHome;
       shell.env.PWD = shell.cwd;
       if (shell.env.OLDPWD) shell.env.OLDPWD = move(shell.env.OLDPWD);
+      if (shell.env.HISTFILE) shell.env.HISTFILE = move(shell.env.HISTFILE);
       shell.env.PATH = (shell.env.PATH || '').split(':').map(move).join(':');
       config.home = newHome;
       config.load();
+    } else if (e.type === 'restore') {
+      // restore: a directory in the way of an original file was renamed
+      if (!vfs.isDir(shell.cwd)) { shell.cwd = machine.home; shell.env.PWD = machine.home; }
     } else if (e.type === 'reset') {
-      // resetfs: the terminal that ran it goes home, the others if their directory is gone
+      // reset(): the terminal that did it goes home, the others if their directory is gone
       if (e.by === kernel || !vfs.isDir(shell.cwd)) { shell.cwd = machine.home; shell.env.PWD = machine.home; }
       if (e.by !== kernel) emit('reset', { factory: false });
     } else if (e.type === 'factory') {
       writeFiles(files);
       shell.history.length = 0;
       freshShellState();
+      started = false; // ~/.bashrc again, before the next prompt
       config.home = machine.home;
       config.load();
       term.reset();
@@ -332,7 +352,7 @@ export async function createWebTerm(element, options = {}) {
      *  cwd      the shell's directory has changed (after a command)
      *  output   text written to the terminal (escape sequences included)
      *  drop     files dropped on the terminal were copied ({ files, dirs, errors })
-     *  reset    factory-reset (or reset()) restored the computer
+     *  reset    restore factory (or reset()) restored the computer
      */
     on(type, fn) {
       if (!handlers.has(type)) handlers.set(type, new Set());
@@ -400,12 +420,22 @@ export async function createWebTerm(element, options = {}) {
     },
 
     /**
-     * Put the files back as in a new computer (like resetfs), then the files of
-     * the options; the user name, history and variables stay. It is the same
-     * computer for all its terminals and tabs: they see it too.
+     * Put the files back as in a new computer, then the files of the options;
+     * the files the student added are erased (unlike restore('all')). The user
+     * name, history and variables stay. It is the same computer for all its
+     * terminals and tabs: they see it too.
      */
     reset() { machine.resetFs({ by: kernel }); writeFiles(files, { overwrite: true }); emit('reset', { factory: false }); },
-    /** Erase everything saved (files, history, user name) and start again (like factory-reset). */
+    /**
+     * Like the restore command: 'system' (all but the home directory), 'home'
+     * or 'all' puts back the original files that were deleted or changed, and
+     * keeps the files the student added. Returns [{ path, type, action, to }].
+     */
+    restore(what = 'all') {
+      if (!['system', 'home', 'all'].includes(what)) throw new Error(`restore: unknown target "${what}" (system, home or all)`);
+      return machine.restore(what).plan;
+    },
+    /** Erase everything saved (files, history, user name) and start again (like restore factory). */
     factoryReset: () => machine.factoryReset(),
 
     focus() { term.focus(); },

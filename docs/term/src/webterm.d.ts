@@ -104,11 +104,27 @@ export interface WebTerm {
   run(line: string): void;
   interrupt(): void;
   screen(opts?: { all?: boolean }): string;
+  /** The files of a new computer plus `files`; the student's own files are erased. */
   reset(): void;
+  /**
+   * Like the restore command: put back the original files that were deleted or
+   * changed ('system': all but the home directory, 'home', 'all'); the
+   * student's own files are kept. Returns what was done.
+   */
+  restore(what?: 'system' | 'home' | 'all'): RestoreItem[];
+  /** Like `restore factory`. */
   factoryReset(): Promise<void>;
   focus(): void;
   fit(): void;
   dispose(): Promise<void>;
+}
+
+export interface RestoreItem {
+  path: string;
+  type: 'file' | 'dir';
+  /** create: was missing; replace: content changed; mode: permissions changed; move: something else was in the way and was renamed `to`. */
+  action: 'create' | 'replace' | 'mode' | 'move';
+  to?: string;
 }
 
 export function createWebTerm(element: HTMLElement, options?: WebTermOptions): Promise<WebTerm>;

@@ -25,8 +25,9 @@ const OPERATORS = ['2>&1', '1>&2', '>&2', '2>>', '&>', '2>', '&&', '||', '>>', '
 const REDIRECTS = new Set(['>', '>>', '<', '2>', '2>>', '2>&1', '1>&2', '>&2', '&>']);
 
 export class Shell {
-  constructor(kernel, { env, cwd, stdin, stdout, stderr, history = [], onHistory = null, interactive = false, prompt = null, messages = null, onCommand = null, hidden = false }) {
+  constructor(kernel, { env, cwd, stdin, stdout, stderr, history = [], onHistory = null, interactive = false, prompt = null, messages = null, onCommand = null, beforePrompt = null, hidden = false }) {
     this.onCommand = onCommand; // called after each command line typed by the user
+    this.beforePrompt = beforePrompt; // async, before each prompt (runs ~/.bashrc at start)
     this.hidden = hidden;       // run by the embedding page (WebTerm.exec), not by the user
     this.promptFn = prompt;     // builds the prompt (from the user's configuration)
     this.messagesFn = messages; // messages to show before the prompt (configuration errors)
@@ -71,6 +72,12 @@ export class Shell {
       // Like zsh: if the last output did not end with a newline, add one.
       await tty.flush();
       if (tty.cursorX() !== 0) tty.write('\r\n');
+      if (this.beforePrompt) {
+        this.running = true;
+        try { await this.beforePrompt(); } catch (e) { console.error(e); } finally { this.running = false; }
+        await tty.flush();
+        if (tty.cursorX() !== 0) tty.write('\r\n');
+      }
       for (const m of this.messagesFn?.() ?? []) tty.write(`\x1b[33m${m}\x1b[0m\r\n`);
       let text = await tty.readLine({
         prompt: this.prompt(),
@@ -153,6 +160,35 @@ export class Shell {
       this.status = e.kind === 'interrupt' ? 130 : e.n; // exit N
     }
     return this.status;
+  }
+
+  /**
+   * Run a script in this shell itself (source FILE, . FILE): its cd and
+   * variables stay when it ends. `exit` ends the script, not the shell.
+   */
+  async source(text, args = [], name = 'source') {
+    const saved = this.positional;
+    if (args.length) this.positional = [name, ...args];
+    try {
+      let program;
+      try {
+        program = parseProgram(text, (t) => this.check(t));
+      } catch (e) {
+        if (!(e instanceof SyntaxError_)) throw e;
+        const where = text.includes('\n') ? `line ${lineOf(text, e.pos)}: ` : '';
+        this.stderr.write(`${name}: ${where}syntax error: ${e.message}\n`);
+        return (this.status = 2);
+      }
+      try {
+        await this.runList(program);
+      } catch (e) {
+        if (!(e instanceof ControlFlow)) throw e;
+        this.status = e.kind === 'interrupt' ? 130 : e.n;
+      }
+      return this.status;
+    } finally {
+      this.positional = saved;
+    }
   }
 
   /** Run one command line (used for $(...)). */
@@ -609,6 +645,7 @@ export class Shell {
       }
       // break, continue and exit are part of the shell's language, not programs:
       // they change what the shell itself does next.
+      if (words[0] === '.') words[0] = 'source'; // ". FILE" is the short name of source
       const [name, arg] = words;
       if (name === 'break' || name === 'continue') {
         if (!this.loops) { stderr.write(`${name}: only meaningful in a loop (for, while, until)\n`); return 1; }

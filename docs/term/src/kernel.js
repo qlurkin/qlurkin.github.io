@@ -312,10 +312,13 @@ export class Kernel {
         history: shell.history,
         clearHistory: () => shell.clearHistory(),
         runScript: (text, args) => shell.subshell(proc).runScript(text, args),
+        /** Run a script in this shell itself: its cd and variables stay (source, .). */
+        source: (text, args, name) => shell.source(text, args, name),
       },
 
       system: {
-        resetFs: () => kernel.hooks.resetFs?.(),
+        /** restore system | home | all: what would change ({ dryRun: true }), or do it. */
+        restore: (what, { dryRun = false } = {}) => kernel.hooks.restore?.(what, { dryRun }),
         factoryReset: () => kernel.hooks.factoryReset?.(),
         renameUser: (name) => kernel.hooks.renameUser?.(name),
         mounts: () => [...vfs.mounts].map(([path, m]) => ({ path, ...m })),

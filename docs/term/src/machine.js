@@ -10,11 +10,20 @@
 // of those paths is sent to the other tabs, which apply it (vfs.applyEdits).
 // Each tab saves the whole file system after each change, so the saved copy
 // is the latest one, whichever tab wrote it last.
+//
+// Like on Linux, the user is a line of /etc/passwd (simplified here to
+// NAME:ID:FULL NAME:HOME, without passwords or groups), and the shells add
+// the commands typed to ~/.bash_history. Both are ordinary files: shared by
+// the tabs, saved, restored like the others.
 import { VFS, base64ToBytes, bytesToData, dirname, normalize } from './vfs.js';
 import * as storage from './storage.js';
 import * as hostfs from './hostfs.js';
 
 const DEFAULT_USER = 'student';   // the disk image has /home/student
+const PASSWD = '/etc/passwd';
+const UID = 1000;                 // the id of the student's account in /etc/passwd
+const HISTFILESIZE = 500;         // lines kept in ~/.bash_history
+const USER_NAME = /^[a-z_][a-z0-9_-]{0,31}$/;
 const SYSTEM_DIRS = /^\/(bin|usr|etc|dev|mnt)(\/|$)/; // updated when the site has a new image
 
 /** localStorage that does nothing when the computer is not saved. */
@@ -76,7 +85,9 @@ export class Machine {
     this.persist = prefix !== null;
     this.local = this.persist ? localStorage : noStorage;
     this.keys = { fs: prefix + 'fs', history: prefix + 'history', user: prefix + 'user', mounts: prefix + 'mounts' };
-    this.user = this.local.getItem(this.keys.user) || user;
+    // until /etc/passwd is read (older versions saved the name in localStorage)
+    const name = this.local.getItem(this.keys.user) || user;
+    this.account = { name, uid: UID, fullName: '', home: `/home/${name}` };
     this.terminals = new Set();
     this.listeners = new Set();  // terminals: fn({ type, ... })
     this.cleanups = [];
@@ -84,10 +95,11 @@ export class Machine {
     this.id = Math.random().toString(36).slice(2);
   }
 
-  get home() { return `/home/${this.user}`; }
+  get user() { return this.account.name; }
+  get home() { return this.account.home; }
   url(p) { return new URL(p, this.base).href; }
 
-  /** Tell the terminals: { type: 'user' | 'reset' | 'factory' | 'warn', ... } */
+  /** Tell the terminals: { type: 'user' | 'reset' | 'restore' | 'factory' | 'warn', ... } */
   notify(event) {
     for (const fn of [...this.listeners]) {
       try { fn(event); } catch (e) { console.error(e); }
@@ -123,8 +135,10 @@ export class Machine {
         console.warn('Could not read the saved file system', e);
       }
     }
-    this.vfs = this.loadSaved(saved) ?? imageToVfs(this.image);
-    this.ensureHome();
+    const loaded = this.loadSaved(saved);
+    this.vfs = loaded ?? imageToVfs(this.image);
+    this.setupAccount(!loaded);
+    this.migrateHistory();
 
     this.varMount = this.withVar ? await this.loadVar() : null;
     this.mountVar();
@@ -152,9 +166,21 @@ export class Machine {
       if (saved.version !== image.version) {
         for (const e of image.entries) {
           if (!SYSTEM_DIRS.test(e.path)) continue;
+          if (e.path === PASSWD && vfs.exists(PASSWD)) continue; // the user's account
           if (e.type === 'dir') { if (!vfs.isDir(e.path)) vfs.mkdir(e.path, { parents: true, mode: e.mode }); }
           else vfs.writeFile(e.path, e.text ?? base64ToBytes(e.base64), { mode: e.mode, immutable: !!e.immutable, force: true });
         }
+        // Protected files the new image no longer has (old commands) cannot be
+        // deleted by the user: remove them.
+        const inImage = new Set(image.entries.map((e) => e.path));
+        const drop = (dir, path) => {
+          for (const [name, n] of [...dir.children]) {
+            const p = path === '/' ? '/' + name : `${path}/${name}`;
+            if (n.type === 'dir') drop(n, p);
+            else if (n.immutable && !inImage.has(p)) dir.children.delete(name);
+          }
+        };
+        drop(vfs.root, '/');
       }
       // Sessions saved before ~/.config existed get the default configuration.
       const imageHome = `/home/${DEFAULT_USER}`;
@@ -180,6 +206,83 @@ export class Machine {
     const imageHome = `/home/${DEFAULT_USER}`;
     if (this.home !== imageHome && vfs.isDir(imageHome)) vfs.rename(imageHome, this.home); // fresh image
     else vfs.mkdir(this.home, { parents: true });
+  }
+
+  // ---------------------------------------------------------------- the user (/etc/passwd)
+
+  /** The student's account: the line of /etc/passwd with id 1000, or null if there is none. */
+  readAccount() {
+    const vfs = this.vfs;
+    if (!vfs.isFile(PASSWD)) return null;
+    let text;
+    try { text = vfs.readText(PASSWD); } catch { return null; }
+    for (const line of text.split('\n')) {
+      if (!line.trim() || line.trimStart().startsWith('#')) continue;
+      const [name, uid, fullName = '', home = ''] = line.split(':');
+      if (Number(uid) !== UID) continue;
+      if (!USER_NAME.test(name) || !home.startsWith('/')) return null;
+      return { name, uid: UID, fullName, home: normalize(home) };
+    }
+    return null;
+  }
+
+  /** /etc/passwd with the student's line set to `account` (the other lines are kept). */
+  passwdText(account) {
+    const line = `${account.name}:${UID}:${account.fullName}:${account.home}`;
+    let text = '';
+    try { if (this.vfs.isFile(PASSWD)) text = this.vfs.readText(PASSWD); } catch { /* rewritten */ }
+    const lines = text.split('\n').filter((l, i, all) => l || i < all.length - 1);
+    const i = lines.findIndex((l) => !l.trimStart().startsWith('#') && Number(l.split(':')[1]) === UID);
+    if (i >= 0) lines[i] = line;
+    else { if (!lines.length) lines.push('# NAME:ID:FULL NAME:HOME DIRECTORY'); lines.push(line); }
+    return lines.join('\n') + '\n';
+  }
+
+  writeAccount(account) {
+    this.vfs.writeFile(PASSWD, this.passwdText(account), { mode: 0o644, force: true });
+  }
+
+  /** At start (and after a reset): read the account, migrate older saves, make the home. */
+  setupAccount(fresh) {
+    const old = this.local.getItem(this.keys.user); // older versions kept the name there
+    let account = this.readAccount() ?? { name: DEFAULT_USER, uid: UID, fullName: 'Student', home: `/home/${DEFAULT_USER}` };
+    const name = old || (fresh ? this.defaultUser : null);
+    if (name && name !== account.name) {
+      account = { ...account, name, home: `/home/${name}` };
+      this.writeAccount(account);
+    }
+    if (old) this.local.removeItem(this.keys.user);
+    this.account = account;
+    this.passwdData = this.vfs.lookup(PASSWD)?.data;
+    this.passwdBroken = false;
+    this.ensureHome();
+  }
+
+  /**
+   * /etc/passwd changed (chuser, an editor, another tab): the user follows it.
+   * If it has no valid line for id 1000, the last good one is kept.
+   */
+  syncAccount() {
+    if (this.resetting) return;
+    const data = this.vfs.lookup(PASSWD)?.data;
+    if (data === this.passwdData) return;
+    this.passwdData = data;
+    const account = this.readAccount();
+    if (!account) {
+      if (!this.passwdBroken) this.warn(`${PASSWD} has no valid line for user ID ${UID}: you stay ${this.user} ("restore system" repairs it)`);
+      this.passwdBroken = true;
+      return;
+    }
+    this.passwdBroken = false;
+    const old = this.account;
+    this.account = account;
+    if (account.name === old.name && account.home === old.home) return;
+    // chuser renamed the home directory; after an edit by hand, a missing home is created
+    const moved = old.home !== account.home && !this.vfs.exists(old.home) && this.vfs.isDir(account.home);
+    if (!this.vfs.isDir(account.home)) {
+      try { this.vfs.mkdir(account.home, { parents: true }); } catch (e) { this.warn(`cannot create ${account.home}: ${e.message}`); }
+    }
+    this.notify({ type: 'user', name: account.name, oldHome: old.home, newHome: account.home, moved });
   }
 
   /** Write files given as { path: content } (paths may start with ~). */
@@ -249,6 +352,7 @@ export class Machine {
     this.warned = false;
     this.saveListener = () => this.save();
     this.vfs.onChange(this.saveListener);
+    this.vfs.onChange(() => this.syncAccount());
     this.save();
   }
 
@@ -278,19 +382,42 @@ export class Machine {
   }
 
   // ---------------------------------------------------------------- history
-  // Each shell has its own history (↑ shows its own commands), and adds its
-  // commands to the saved one, which new shells start with (like bash's histappend).
+  // Each shell has its own history (↑ shows its own commands), and adds each
+  // command to ~/.bash_history, which new shells start with (like bash with
+  // histappend). $HISTFILE chooses another file; empty, nothing is written.
 
-  loadHistory() {
-    try { return JSON.parse(this.local.getItem(this.keys.history)) || []; } catch { return []; }
+  historyFile(env = {}) {
+    if (!('HISTFILE' in env)) return `${this.home}/.bash_history`;
+    return env.HISTFILE ? this.resolve(env.HISTFILE) : null;
   }
 
-  appendHistory(history) {
-    if (!history.length) { this.local.setItem(this.keys.history, '[]'); return; } // history -c
-    const line = history[history.length - 1];
-    const saved = this.loadHistory();
-    if (saved[saved.length - 1] !== line) saved.push(line);
-    this.local.setItem(this.keys.history, JSON.stringify(saved.slice(-500)));
+  loadHistory(file = this.historyFile()) {
+    try {
+      if (!file || !this.vfs.isFile(file)) return [];
+      return this.vfs.readText(file).split('\n').filter((l) => l.trim()).slice(-HISTFILESIZE);
+    } catch { return []; }
+  }
+
+  appendHistory(line, file = this.historyFile()) {
+    if (!file || !line) return;
+    try {
+      const vfs = this.vfs;
+      const text = vfs.isFile(file) ? vfs.readText(file) : '';
+      const lines = text.split('\n').filter((l) => l);
+      if (lines[lines.length - 1] === line) return;
+      if (lines.length >= HISTFILESIZE) vfs.writeFile(file, [...lines.slice(-(HISTFILESIZE - 1)), line].join('\n') + '\n');
+      else vfs.writeFile(file, (text && !text.endsWith('\n') ? '\n' : '') + line + '\n', { append: true });
+    } catch { /* read-only, a directory...: like bash, the history is not saved */ }
+  }
+
+  /** Older versions kept the history in localStorage: move it to ~/.bash_history (once). */
+  migrateHistory() {
+    let old = null;
+    try { old = JSON.parse(this.local.getItem(this.keys.history)); } catch { /* ignored */ }
+    this.local.removeItem(this.keys.history);
+    const file = this.historyFile();
+    if (!Array.isArray(old) || !old.length || this.vfs.exists(file)) return;
+    try { this.vfs.writeFile(file, old.slice(-HISTFILESIZE).join('\n') + '\n'); } catch { /* ignored */ }
   }
 
   // ---------------------------------------------------------------- folders of the computer
@@ -437,42 +564,124 @@ export class Machine {
   receive(msg) {
     if (!msg || msg.from === this.id || this.disposed) return;
     if (msg.type === 'edits') this.vfs.applyEdits(msg.edits);
-    else if (msg.type === 'user') this.setUser(msg.name, { remote: true });
     else if (msg.type === 'resetfs') this.resetFs({ remote: true });
     else if (msg.type === 'factory') this.factoryReset({ remote: true });
   }
 
-  // ---------------------------------------------------------------- system calls (resetfs, chuser, factory-reset)
+  // ---------------------------------------------------------------- system calls (restore, chuser; reset() of the API)
 
-  /** Put back the files of a new computer; the user keeps their name. */
+  /** reset() of the API: the files of a new computer, the user's are erased; the user keeps their name. */
   resetFs({ remote = false, by = null } = {}) {
     if (!remote) this.post({ type: 'resetfs' });
     const vfs = this.vfs;
     vfs.quiet++; // each tab does the same: nothing to send
+    this.resetting = true;
     try {
       vfs.root = imageToVfs(this.image).root;
+      this.writeAccount(this.account); // the user keeps their name
+      this.passwdData = vfs.lookup(PASSWD)?.data;
       this.ensureHome(); // /home/student becomes the user's home again
       this.mountVar();
       for (const hm of this.hostMounts.values()) this.attachHost(hm); // the folders of the computer stay
     } finally {
       vfs.quiet--;
+      this.resetting = false;
     }
     vfs.changed();
     this.notify({ type: 'reset', by });
   }
 
-  /** chuser: the home directory is renamed (the other tabs get that change as an edit). */
-  setUser(name, { remote = false } = {}) {
+  /**
+   * The image entries restored by `restore WHAT` ('system': all but the home
+   * directory, 'home', 'all'), with their path in this computer (the image's
+   * /home/student is the user's home). What is mounted (/var, folders of the
+   * computer) is not touched.
+   */
+  restoreEntries(what) {
+    const imageHome = `/home/${DEFAULT_USER}`;
+    const out = [];
+    for (const e of this.image.entries) {
+      const inHome = e.path === imageHome || e.path.startsWith(imageHome + '/');
+      if (inHome ? what === 'system' : what === 'home') continue;
+      const path = inHome ? this.home + e.path.slice(imageHome.length) : e.path;
+      if (this.vfs.inMount(path)) continue;
+      out.push({ ...e, path });
+    }
+    return out;
+  }
+
+  /**
+   * What `restore WHAT` would do, without doing it: [{ path, type, action, to }]
+   * action: 'create' (missing), 'replace' (content changed), 'mode' (only the
+   * permissions changed), 'move' (something else is in the way: it is renamed
+   * `to`, then the original is created). Files that are not in the image are kept.
+   */
+  restorePlan(what) {
+    const vfs = this.vfs;
+    const plan = [];
+    const gone = [];          // paths moved aside: what was below them is gone too
+    const taken = new Set();  // names chosen for what is moved aside
+    const asideName = (path) => {
+      for (let i = 1; ; i++) {
+        const p = `${path}.saved${i > 1 ? '-' + i : ''}`;
+        if (!vfs.lookup(p) && !taken.has(p)) { taken.add(p); return p; }
+      }
+    };
+    for (let e of this.restoreEntries(what)) {
+      if (e.path === PASSWD) {
+        // the account is the user's: only a missing or broken /etc/passwd is rewritten, with the current user
+        if (this.readAccount()) continue;
+        e = { ...e, text: this.passwdText(this.account), base64: undefined };
+      }
+      const item = { path: e.path, type: e.type, entry: e };
+      const n = gone.some((g) => e.path.startsWith(g + '/')) ? null : vfs.lookup(e.path);
+      if (!n) item.action = 'create';
+      else if (n.type !== e.type) { item.action = 'move'; item.to = asideName(e.path); gone.push(e.path); }
+      else if (e.type === 'file' && !sameData(n.data, e)) item.action = 'replace';
+      else if ((n.mode & 0o777) !== e.mode) item.action = 'mode';
+      else continue;
+      plan.push(item);
+    }
+    return plan;
+  }
+
+  /**
+   * restore system | home | all: put back the files of a new computer that
+   * were deleted or changed; the files the user added are kept. The other tabs
+   * get the changes as edits. Returns { plan, errors }.
+   */
+  restore(what) {
+    const vfs = this.vfs;
+    const plan = this.restorePlan(what);
+    const errors = [];
+    for (const { path, type, action, to, entry: e } of plan) {
+      try {
+        if (action === 'move') vfs.rename(path, to);
+        if (type === 'dir') {
+          if (action === 'mode') vfs.chmod(path, e.mode);
+          else vfs.mkdir(path, { mode: e.mode });
+        } else {
+          vfs.writeFile(path, e.text ?? base64ToBytes(e.base64), { mode: e.mode, immutable: !!e.immutable, force: true });
+        }
+      } catch (err) {
+        errors.push(`${path}: ${err.message || err}`);
+      }
+    }
+    this.notify({ type: 'restore' });
+    return { plan: plan.map(({ entry, ...item }) => item), errors };
+  }
+
+  /**
+   * chuser: like usermod -l NAME -d /home/NAME -m: the home directory is
+   * renamed, then /etc/passwd is changed, and syncAccount() tells the
+   * terminals (the other tabs get both changes as edits, and do the same).
+   */
+  setUser(name) {
     const oldHome = this.home;
     const newHome = `/home/${name}`;
-    if (!remote) {
-      this.post({ type: 'user', name });
-      if (this.vfs.isDir(oldHome)) this.vfs.rename(oldHome, newHome);
-      else this.vfs.mkdir(newHome, { parents: true });
-      this.local.setItem(this.keys.user, name);
-    }
-    this.user = name;
-    this.notify({ type: 'user', name, oldHome, newHome });
+    if (this.vfs.isDir(oldHome)) this.vfs.rename(oldHome, newHome);
+    else this.vfs.mkdir(newHome, { parents: true });
+    this.writeAccount({ ...this.account, name, home: newHome });
   }
 
   /** Forget everything saved in this browser and start again (every tab of this computer). */
@@ -493,15 +702,16 @@ export class Machine {
     if (this.standalone) { location.reload(); return new Promise(() => {}); }
     // Embedded: restart in place, without reloading the page that contains us.
     vfs.quiet++;
+    this.resetting = true;
     try {
       for (const path of [...this.hostMounts.keys()]) { this.hostMounts.delete(path); vfs.unmount(path); }
       this.forgetHost();
       vfs.root = imageToVfs(this.image).root;
-      this.user = this.defaultUser;
-      this.ensureHome();
+      this.setupAccount(true);
       this.mountVar();
     } finally {
       vfs.quiet--;
+      this.resetting = false;
     }
     vfs.listeners.add(this.saveListener);
     this.notify({ type: 'factory' }); // the terminals write their files and start again
@@ -530,4 +740,14 @@ export class Machine {
     await this.saving; // the last changes are saved
     await Promise.all([...this.hostMounts.values()].map((hm) => hm.flush().catch(() => {})));
   }
+}
+
+/** True if the data of a file node is the content of image entry `e`. */
+function sameData(data, e) {
+  if (e.text !== undefined && typeof data === 'string') return data === e.text;
+  const a = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+  const b = e.text !== undefined ? new TextEncoder().encode(e.text) : base64ToBytes(e.base64);
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
 }
